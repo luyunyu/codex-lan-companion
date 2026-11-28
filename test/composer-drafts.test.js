@@ -112,3 +112,16 @@ test("existing inline references never reopen completion while typing after them
   input.selectionStart = input.value.length;
   assert.equal(api.pluginMentionMatch().query, "other");
 });
+
+test("queued repetitions stay visible until each appears in a new rollout record", () => {
+  const functions = source.slice(source.indexOf("function normalizedMessageContent("), source.indexOf("\nfunction renderCurrentMessages("));
+  const meta = source.slice(source.indexOf("function messageMetaTop("), source.indexOf("\nfunction renderTurnSummary("));
+  const state = { pendingMessages: ["one", "two"].map((id) => ({ id, threadId: "a", kind: "pending", role: "user",
+    queuedSubmissionId: id, content: "continue", minOffset: 100 })) };
+  const { merge, label } = vm.runInNewContext(`${functions}\n${meta}\n({ merge: mergePendingMessages, label: messageMetaTop })`, { state, t: (key) => key });
+  const messages = [40, 120, 140].map((sourceOffset) => ({ role: "user", content: "continue", sourceOffset }));
+  for (let count = 1; count <= messages.length; count++) {
+    const merged = merge({ thread: { id: "a" }, messages: messages.slice(0, count) });
+    assert.equal(merged.filter((item) => label(item) === "queuedForOwner").length, 3 - count);
+  }
+});

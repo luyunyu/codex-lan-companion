@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — 2026-11-28
+
+- Document the 10-second external queue check in Codex CLI `0.171.0-alpha.13.2`, its effect on idle replies and how it differs from Companion’s browser update timing.
+- Record shared delivery checks with Desktop `26.1120.41243`. An idle Desktop-created conversation reached the local test model in 55 ms. Queue fallback, Node REPL and a human command denial were verified. The bundled `codex_app` plugin could not start without its Desktop-provided pipe.
+
+## Unreleased — 2026-11-27
+
+- Start the confirmed head entry of an idle shared App Server conversation immediately over its local Unix socket. Preserve the durable queue receipt if acceleration is unavailable or its outcome is uncertain.
+- Deliver replies to writer-held local conversations through the Codex App Server queue when Desktop IPC is unavailable. Show queue acknowledgements separately from running turns and preserve the original conversation across ownership changes.
+- Stop automatic resubmission after an ambiguous IPC timeout.
+
+## Unreleased — 2026-11-24
+
+- Resume existing local conversations through the bundled App Server when the Desktop IPC socket is missing or refuses the connection before send. Report a conflict when another Codex process holds the writer.
+
+## Unreleased — 2026-11-23
+
+- Preserve a separate completion/interruption duration marker for every turn, including response-only subagents and turns without assistant output. Recover missing start events within a bounded lifecycle scan, and retain markers across refresh and history pagination.
+
+## Unreleased — 2026-11-20
+
+- Replace browser message, conversation-list and account polling with an authenticated SSE connection. Message and list notifications reuse the existing snapshot APIs and current project/search filters; account and quota updates carry complete display snapshots.
+- Debounce message refreshes for 400 ms, cap notification waiting at 2 seconds and limit scheduled message reads to one every 2 seconds. Coalesce in-flight updates, retry failed reads, and reload current snapshots after reconnecting or returning to the page.
+- Share local file watchers, a 10-second file-stat reconciliation and account refreshes between viewers. Coalesce quota reads to at most once per minute during normal operation, push changed state only, invalidate list caches before notifying, and isolate home changes and stream shutdown.
+
+## Unreleased — 2026-11-16
+
+- Show live per-turn elapsed time from recorded lifecycle timestamps, recover long-running turn starts within bounded history reads, and preserve fixed completion/interruption durations with labeled legacy estimates.
+
+## Unreleased — 2026-11-04
+
+- Increase the lifecycle status backward search limit from 8 MiB to 12 MiB for long-running conversations and subagents.
+
 ## Unreleased — 2026-11-01
 
 - Refresh both READMEs with the fork feature summary, recent fixes, macOS server support scope and task ownership implications when restarting.

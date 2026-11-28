@@ -1,9 +1,11 @@
 import { installUserInputDialog } from "./user-input-dialog.js";
 import { renderMarkdown, isVisibleMessage, assistantMessageStyle, renderUserInputReply } from "./message-format.js";
 import { mergeMessageHistory } from "./message-history.js";
+import { mergeTurnHistory } from "./turn-timing.js";
 import { installInlineComposer } from "./inline-composer.js";
 import { composerMarkdown } from "./mention-format.js";
 import { installFilePicker } from "./file-picker.js";
+import { RefreshScheduler, UpdateChannel } from "./live-updates.js";
 
 const state = {
   threads: [],
@@ -76,10 +78,7 @@ const state = {
 
 const PROJECT_FILTER_STORAGE_KEY = "codexLanProjectFilter";
 const MESSAGE_SYNC_LIMIT = 40;
-const THREAD_SYNC_INTERVAL_MS = 12000;
-const MESSAGE_SYNC_THINKING_MS = 2000;
-const MESSAGE_SYNC_IDLE_MS = 6000;
-const ACCOUNT_SYNC_INTERVAL_MS = 30000;
+const SYNC_RETRY_MS = 1000;
 const THREAD_SYNC_BACKOFF_MAX_MS = 60000;
 const MESSAGE_SYNC_BACKOFF_MAX_MS = 30000;
 const ACCOUNT_SYNC_BACKOFF_MAX_MS = 120000;
@@ -186,7 +185,7 @@ const I18N = {
     noThreads: "没有匹配的对话",
     loadedThreads: "已加载 {count} / {total} 个对话",
     selectThread: "选择一个对话",
-    syncEvery: "每 3 秒自动同步",
+    syncEvery: "通过变更通知自动同步",
     pickThread: "从左侧选择一个 Codex 对话。",
     tool: "工具",
     roleTool: "工具",
@@ -252,6 +251,12 @@ const I18N = {
     emptyThread: "这个对话暂时没有可展示内容。",
     contents: "已加载 {count} 条消息",
     thinking: "思考中...",
+    turnElapsed: "已运行 {duration}",
+    turnDuration: "耗时 {duration}",
+    turnCompleted: "本轮已完成",
+    turnTimingUnavailable: "耗时未知",
+    turnInterrupted: "已中断",
+    estimatedDuration: "约 {duration}",
     threadRunning: "运行中",
     processing: "正在处理",
     sent: "已发送",
@@ -280,6 +285,7 @@ const I18N = {
     hourWindow: "{count} 小时窗口",
     minuteWindow: "{count} 分钟窗口",
     resetAt: "重置 {time}",
+    queuedForOwner: "已排队，等待 Codex 执行",
     sendFailed: "发送失败：{message}",
     interruptFailed: "停止失败：{message}",
     busyCannotSend: "Codex 正在处理。请先停止当前任务，再发送这条消息。",
@@ -348,7 +354,7 @@ const I18N = {
     noThreads: "No matching conversations",
     loadedThreads: "Loaded {count} / {total} conversations",
     selectThread: "Select a conversation",
-    syncEvery: "Auto-syncs every 3 seconds",
+    syncEvery: "Syncs when changes are reported",
     pickThread: "Select a Codex conversation from the left.",
     tool: "Tools",
     roleTool: "Tool",
@@ -414,6 +420,12 @@ const I18N = {
     emptyThread: "This conversation has no displayable content yet.",
     contents: "{count} messages loaded",
     thinking: "Thinking...",
+    turnElapsed: "Running for {duration}",
+    turnDuration: "Took {duration}",
+    turnCompleted: "Turn completed",
+    turnTimingUnavailable: "Duration unavailable",
+    turnInterrupted: "Interrupted",
+    estimatedDuration: "About {duration}",
     threadRunning: "Running",
     processing: "Processing",
     sent: "Sent",
@@ -442,6 +454,7 @@ const I18N = {
     hourWindow: "{count} hour window",
     minuteWindow: "{count} minute window",
     resetAt: "resets {time}",
+    queuedForOwner: "Queued for Codex",
     sendFailed: "Send failed: {message}",
     interruptFailed: "Stop failed: {message}",
     busyCannotSend: "Codex is still processing. Stop the current task before sending this message.",
@@ -551,6 +564,7 @@ function selectComposerThread(threadId, { moveDraft = false } = {}) {
   closePluginMentionMenu();
   closeSkillMentionMenu();
   autoResizeComposerInput();
+  state.onSelectionChange?.();
 }
 
 function t(key, values = {}) {
@@ -669,6 +683,7 @@ function hideAuthGate() {
 }
 
 function lockApp(message = "") {
+  state.stopUpdates?.();
   if (state.authLocked && els.authGate.hidden === false) {
     if (message) els.authError.textContent = message;
     return;
@@ -684,6 +699,9 @@ function lockApp(message = "") {
   state.subagentMenuOpen = false;
   renderSubagents();
   state.config = null;
+  state.threadRequestSeq += 1;
+  state.threadLoading = false;
+  state.activeMessageRequest = null;
   state.messagesSignature = "";
   state.pendingMessages = [];
   state.lastMessagesData = null;
@@ -1170,20 +1188,39 @@ function roleBadge(message) {
 }
 
 function messageMetaTop(message, previousUserMessage) {
-  if (message.role === "user") return t("sent");
+  if (message.role === "user") return t(message.queuedSubmissionId ? "queuedForOwner" : "sent");
   if (message.role === "assistant") {
-    const inferredDuration =
-      message.durationMs ||
-      (previousUserMessage?.timestamp && message.timestamp
-        ? new Date(message.timestamp).getTime() - new Date(previousUserMessage.timestamp).getTime()
-        : 0);
-    const duration = formatDuration(inferredDuration);
-    return duration ? `${t("processed")} ${duration}` : t("processed");
+    const exactDuration = Number.isFinite(message.durationMs) && message.durationMs >= 0;
+    const inferredDuration = exactDuration ? message.durationMs
+      : message.completedAtMs && message.turnStartedAtMs ? message.completedAtMs - message.turnStartedAtMs
+      : previousUserMessage?.timestamp && message.timestamp
+        ? Date.parse(message.timestamp) - Date.parse(previousUserMessage.timestamp) : null;
+    const duration = inferredDuration == null || !Number.isFinite(inferredDuration) ? "" : formatDuration(inferredDuration) || "0s";
+    const label = duration ? t("turnDuration", { duration: exactDuration || (message.completedAtMs && message.turnStartedAtMs)
+      ? duration : t("estimatedDuration", { duration }) }) : t("processed");
+    return message.turnStatus === "interrupted" ? `${t("turnInterrupted")} · ${label}` : label;
   }
   if (message.role === "tool") return message.kind || t("tool");
   if (message.role === "interaction") return message.requiresDesktopAction ? t("interactionRequired") : message.kind || t("roleInteraction");
   if (message.role === "notice") return message.kind || t("roleNotice");
   return message.kind || "";
+}
+
+function renderTurnSummary(turn) {
+  const duration = Number.isFinite(turn.durationMs) && turn.durationMs >= 0
+    ? t("turnDuration", { duration: formatDuration(turn.durationMs) || "0s" }) : t("turnTimingUnavailable");
+  const label = t(turn.status === "interrupted" ? "turnInterrupted" : "turnCompleted");
+  return `<div class="turn-summary" role="note"${Number.isSafeInteger(turn.sourceOffset) ? ` data-source-offset="${turn.sourceOffset}"` : ""}><span>${escapeHtml(label)}</span><strong>${escapeHtml(duration)}</strong></div>`;
+}
+
+function updateTurnElapsed() {
+  const node = els.messageList.querySelector("[data-turn-elapsed]");
+  const status = state.threadStatus;
+  if (!node || !status?.thinking) return;
+  const startedAtMs = status.startedAtMs;
+  node.textContent = Number.isFinite(startedAtMs) && startedAtMs > 0
+    ? t("turnElapsed", { duration: formatDuration(Math.max(0, Date.now() - startedAtMs)) || "0s" })
+    : "";
 }
 
 function normalizedMessageContent(content) {
@@ -1208,13 +1245,18 @@ function mergePendingMessages(data) {
   if (!pending.length) return data.messages;
 
   const realUsers = data.messages.filter((message) => message.role === "user");
+  let nextOffset = 0;
   const stillPending = pending.filter((pendingMessage) => {
     const pendingText = normalizedMessageContent(pendingMessage.sentContent || pendingMessage.content);
     const pendingImages = messageImageCount(pendingMessage);
-    return !realUsers.some((message) => {
+    pendingMessage.minOffset = Math.max(pendingMessage.minOffset || 0, nextOffset);
+    const match = realUsers.find((message) => {
+      if (Number.isSafeInteger(message.sourceOffset) && message.sourceOffset < pendingMessage.minOffset) return false;
       if (normalizedMessageContent(message.content) !== pendingText) return false;
       return messageImageCount(message) >= pendingImages;
     });
+    if (Number.isSafeInteger(match?.sourceOffset)) nextOffset = match.sourceOffset + 1;
+    return !match;
   });
   if (stillPending.length !== pending.length) {
     const stillPendingIds = new Set(stillPending.map((message) => message.id));
@@ -1275,6 +1317,7 @@ function addPendingUserMessage(threadId, content, images = []) {
     threadId,
     role: "user",
     kind: "pending",
+    minOffset: state.lastMessagesData?.thread?.id === threadId ? state.lastMessagesData.size || 0 : 0,
     timestamp: new Date().toISOString(),
     content,
     sentContent: content,
@@ -1312,15 +1355,22 @@ function renderMessages(data) {
   els.threadMeta.textContent = `${selected?.projectName || t("noProject")}${t("separator")}${t("contents", { count: chatMessageCount })}${statusText}`;
 
   renderSubagents();
-  if (!displayMessages.length && !data.status?.thinking && !data.hasMore) {
+  if (!displayMessages.length && !data.turns?.length && !data.status?.thinking && !data.hasMore) {
     els.messageList.innerHTML = `<div class="empty-state">${escapeHtml(state.selectedId === DRAFT_THREAD_ID ? t("newConversationReady") : t("emptyThread"))}</div>`;
     updateScrollToBottomButton();
     return;
   }
 
   let previousUserMessage = null;
-  const messageHtml = displayMessages
+  const firstOffset = displayMessages.find((message) => Number.isSafeInteger(message.sourceOffset))?.sourceOffset ?? 0;
+  const timeline = [...displayMessages, ...(data.turns || [])
+    .filter((turn) => (turn.sourceOffset ?? 0) >= firstOffset)
+    .map((turn) => ({ ...turn, role: "turn_summary" }))]
+    .sort((a, b) => (Date.parse(a.timestamp) || 0) - (Date.parse(b.timestamp) || 0)
+      || (a.sourceOffset ?? Number.MAX_SAFE_INTEGER) - (b.sourceOffset ?? Number.MAX_SAFE_INTEGER));
+  const messageHtml = timeline
     .map((message) => {
+      if (message.role === "turn_summary") return renderTurnSummary(message);
       const assistantStyle = assistantMessageStyle(message);
       const isInteraction = message.role === "interaction";
       const isNotice = message.role === "notice";
@@ -1358,7 +1408,7 @@ function renderMessages(data) {
       <article class="message assistant thinking-message">
         <div class="role">${roleBadge({ role: "assistant" })}</div>
         <div class="bubble thinking-bubble">
-          <div class="message-meta message-meta-top">${escapeHtml(t("processing"))}</div>
+          <div class="message-meta message-meta-top">${escapeHtml(t("processing"))} <span data-turn-elapsed></span></div>
           <p>${escapeHtml(t("thinking").replace("...", ""))}<span class="thinking-dots" aria-hidden="true"></span></p>
         </div>
       </article>
@@ -1369,6 +1419,7 @@ function renderMessages(data) {
     ? `<div class="message-history-controls"><button type="button" class="load-older-messages" ${history?.loading ? "disabled" : ""}>${escapeHtml(t(history?.loading ? "loadingOlderMessages" : history?.error ? "historyLoadFailed" : "loadOlderMessages"))}</button></div>`
     : history?.expanded ? `<div class="message-history-controls">${escapeHtml(t("historyStart"))}</div>` : "";
   els.messageList.innerHTML = `${historyHtml}${messageHtml}${thinkingHtml}`;
+  updateTurnElapsed();
   updateScrollToBottomButton();
 }
 
@@ -1457,16 +1508,21 @@ function closeAccountPanel() {
 }
 
 async function loadAccount() {
+  const version = state.codexHomeVersion;
   try {
-    state.account = await fetchJson("/api/account");
-    applyHomeContext(state.account);
-    renderAccount();
-    noteSyncSuccess("account");
+    const data = await fetchJson("/api/account");
+    if (version === state.codexHomeVersion && !state.authLocked) applyAccountState(data);
   } catch {
-    noteSyncFailure("account", ACCOUNT_SYNC_INTERVAL_MS, ACCOUNT_SYNC_BACKOFF_MAX_MS);
-    state.account = null;
+    noteSyncFailure("account", SYNC_RETRY_MS, ACCOUNT_SYNC_BACKOFF_MAX_MS);
     renderAccount();
   }
+}
+
+function applyAccountState(data) {
+  applyHomeContext(data);
+  state.account = data;
+  renderAccount();
+  noteSyncSuccess("account");
 }
 
 async function fetchJson(url) {
@@ -1488,11 +1544,6 @@ async function fetchJson(url) {
     throw error;
   }
   return data;
-}
-
-function syncDelay(baseMs, backoffMs = 0) {
-  const hiddenMultiplier = document.hidden ? 4 : 1;
-  return Math.max(baseMs * hiddenMultiplier, baseMs + backoffMs);
 }
 
 function nextBackoff(currentMs, baseMs, maxMs) {
@@ -2008,6 +2059,7 @@ async function loadConfig() {
   applyHomeContext(state.config);
   hideAuthGate();
   renderComposerMode();
+  state.startUpdates?.();
 }
 
 function applyHomeContext(data) {
@@ -2017,6 +2069,11 @@ function applyHomeContext(data) {
   state.codexHome = data.codexHome || state.codexHome;
   state.codexHomeVersion = Number.isFinite(version) ? version : state.codexHomeVersion;
   if (!changed) return false;
+  state.threadRequestSeq += 1;
+  state.threadLoading = false;
+  state.messageRequestSeq += 1;
+  state.activeMessageRequest = null;
+  state.account = null;
   userInputDialog.reset();
   filePicker.close();
   state.composerDrafts.clear();
@@ -2063,6 +2120,7 @@ function applyHomeContext(data) {
   closePluginMentionMenu();
   closeSkillMentionMenu();
   els.messageList.innerHTML = `<div class="empty-state">${escapeHtml(t("loading"))}</div>`;
+  state.onHomeChanged?.();
   return true;
 }
 
@@ -2086,7 +2144,6 @@ async function loadThreads({ append = false } = {}) {
       const homeChanged = applyHomeContext(data);
       if (homeChanged) {
         selectComposerThread(null);
-        loadAccount().catch(() => {});
         return await loadThreads();
       }
       rows.push(...(data.threads || []));
@@ -2161,6 +2218,7 @@ async function loadOlderMessages() {
     state.lastMessagesData = {
       ...latest,
       messages: mergeMessageHistory(page.messages, latest.messages),
+      turns: mergeTurnHistory(page.turns, latest.turns),
       hasMore: page.hasMore,
       nextBefore: page.nextBefore
     };
@@ -2221,6 +2279,7 @@ async function loadMessages(force = false, threadId = state.selectedId) {
     history.fileId = data.historyFileId;
     if (history.expanded && previous) {
       data.messages = mergeMessageHistory(previous.messages, data.messages);
+      data.turns = mergeTurnHistory(previous.turns, data.turns);
       data.hasMore = previous.hasMore;
       data.nextBefore = previous.nextBefore;
     }
@@ -2232,8 +2291,8 @@ async function loadMessages(force = false, threadId = state.selectedId) {
     state.threadStatus = data.status || null;
     syncUserInputDialog(data);
     renderComposerMode();
-    const inputSignature = JSON.stringify(data.messages.filter((message) => message.inputRequest).map((message) => [message.requestId, message.requiresDesktopAction]));
-    const signature = `${inputSignature}:${data.thread?.updatedAtMs || ""}:${data.size || ""}:${data.mtimeMs || ""}:${data.status?.thinking ? "thinking" : "idle"}:${data.status?.interactionRequired ? "interaction" : "clear"}:${data.status?.turnId || ""}:${pendingSignature()}`;
+    const inputSignature = JSON.stringify(data.messages.filter((message) => message.role === "interaction" || message.role === "notice"));
+    const signature = `${JSON.stringify(data.turns || [])}:${inputSignature}:${data.thread?.updatedAtMs || ""}:${data.size || ""}:${data.mtimeMs || ""}:${data.status?.thinking ? "thinking" : "idle"}:${data.status?.interactionRequired ? "interaction" : "clear"}:${data.status?.turnId || ""}:${data.status?.startedAtMs || ""}:${pendingSignature()}`;
     if (force || signature !== state.messagesSignature) {
       const wasNearBottom = isMessageListNearBottom();
       const anchor = captureMessageAnchor();
@@ -2247,15 +2306,17 @@ async function loadMessages(force = false, threadId = state.selectedId) {
       updateScrollToBottomButton();
     }
     noteSyncSuccess("message");
+    return true;
   } catch (error) {
     if (state.selectedId !== threadId || state.activeMessageRequest !== request) return;
     if (error.status === 401) throw error;
-    noteSyncFailure("message", state.threadStatus?.thinking ? MESSAGE_SYNC_THINKING_MS : MESSAGE_SYNC_IDLE_MS, MESSAGE_SYNC_BACKOFF_MAX_MS);
+    noteSyncFailure("message", SYNC_RETRY_MS, MESSAGE_SYNC_BACKOFF_MAX_MS);
     if (state.messagesSignature) {
       renderTransientSyncError(error);
     } else {
       els.messageList.innerHTML = `<div class="empty-state">${escapeHtml(error.message)}</div>`;
     }
+    return false;
   } finally {
     if (state.activeMessageRequest === request) state.activeMessageRequest = null;
   }
@@ -2272,7 +2333,7 @@ async function refresh(forceMessages = false) {
       return;
     }
     els.threadCount.textContent = t("syncFailed");
-    noteSyncFailure("thread", THREAD_SYNC_INTERVAL_MS, THREAD_SYNC_BACKOFF_MAX_MS);
+    noteSyncFailure("thread", SYNC_RETRY_MS, THREAD_SYNC_BACKOFF_MAX_MS);
     if (state.threads.length || state.messagesSignature) {
       renderTransientSyncError(error);
     } else {
@@ -2282,48 +2343,7 @@ async function refresh(forceMessages = false) {
 }
 
 function refreshSoon(delayMs = 700) {
-  setTimeout(() => {
-    if (shouldSync()) refresh(true);
-  }, delayMs);
-}
-
-function scheduleThreadSync(delayMs = syncDelay(THREAD_SYNC_INTERVAL_MS, state.threadSyncBackoffMs)) {
-  setTimeout(async () => {
-    try {
-      if (shouldSync()) await loadThreads();
-    } catch (error) {
-      if (error.status === 401) handleUnauthorized(error);
-      else noteSyncFailure("thread", THREAD_SYNC_INTERVAL_MS, THREAD_SYNC_BACKOFF_MAX_MS);
-    } finally {
-      scheduleThreadSync();
-    }
-  }, delayMs);
-}
-
-function scheduleMessageSync(delayMs = syncDelay(state.threadStatus?.thinking ? MESSAGE_SYNC_THINKING_MS : MESSAGE_SYNC_IDLE_MS, state.messageSyncBackoffMs)) {
-  setTimeout(async () => {
-    try {
-      if (shouldSync()) await loadMessages(false);
-    } catch (error) {
-      if (error.status === 401) handleUnauthorized(error);
-      else noteSyncFailure("message", state.threadStatus?.thinking ? MESSAGE_SYNC_THINKING_MS : MESSAGE_SYNC_IDLE_MS, MESSAGE_SYNC_BACKOFF_MAX_MS);
-    } finally {
-      scheduleMessageSync();
-    }
-  }, delayMs);
-}
-
-function scheduleAccountSync(delayMs = syncDelay(ACCOUNT_SYNC_INTERVAL_MS, state.accountSyncBackoffMs)) {
-  setTimeout(async () => {
-    try {
-      if (shouldSync() && state.accountExpanded) await loadAccount();
-    } catch (error) {
-      if (error.status === 401) handleUnauthorized(error);
-      else noteSyncFailure("account", ACCOUNT_SYNC_INTERVAL_MS, ACCOUNT_SYNC_BACKOFF_MAX_MS);
-    } finally {
-      scheduleAccountSync();
-    }
-  }, delayMs);
+  state.scheduleRefresh?.(delayMs);
 }
 
 function shouldRefocusComposer() {
@@ -2456,7 +2476,7 @@ els.threadList.addEventListener("click", (event) => {
 });
 
 els.newThreadButton.addEventListener("click", () => {
-  if (!state.config?.allowWrite || els.newThreadButton.disabled) return;
+  if (!state.config?.allowWrite || els.newThreadButton.disabled || state.composerBusy) return;
   state.threadNavigation = [];
   state.subagents = [];
   state.subagentMenuOpen = false;
@@ -2498,6 +2518,7 @@ els.refreshButton.addEventListener("click", async () => {
       refresh(true),
       new Promise((resolve) => setTimeout(resolve, 500))
     ]);
+    state.restartUpdates?.();
   } finally {
     els.refreshButton.disabled = false;
     els.refreshButton.classList.remove("is-refreshing");
@@ -2639,7 +2660,7 @@ els.accountSummary.addEventListener("click", () => {
   closeContextPanel();
   state.accountExpanded = !state.accountExpanded;
   renderAccount();
-  if (state.accountExpanded) loadAccount();
+  if (state.accountExpanded && !state.account) loadAccount();
 });
 
 els.contextSummary.addEventListener("click", () => {
@@ -2729,7 +2750,6 @@ els.authForm.addEventListener("submit", async (event) => {
   try {
     await loadConfig();
     await refresh(true);
-    await loadAccount();
   } catch (error) {
     if (error.status === 401) {
       lockApp(t("accessCodeWrong"));
@@ -2936,7 +2956,15 @@ els.composerForm.addEventListener("submit", async (event) => {
         state.pendingMessages = state.pendingMessages.filter((pending) => pending.id !== pendingMessageId);
         await loadThreads();
       }
-      state.threadStatus = { ...(state.threadStatus || {}), thinking: true, turnId: result.turnId || state.threadStatus?.turnId || null };
+      if (result.queuedSubmissionId) {
+        const pending = state.pendingMessages.find((item) => item.id === pendingMessageId);
+        if (pending) pending.queuedSubmissionId = result.queuedSubmissionId;
+        state.threadStatus = state.lastMessagesData?.status || previousThreadStatus;
+        state.messagesSignature = "";
+        renderCurrentMessages(true);
+      } else {
+        state.threadStatus = { ...(state.threadStatus || {}), thinking: true, turnId: result.turnId || state.threadStatus?.turnId || null };
+      }
       renderComposerMode();
       refreshSoon(1200);
     }
@@ -2971,12 +2999,67 @@ initResponsiveSidebar();
 
 async function bootstrap() {
   await refresh(true);
-  scheduleThreadSync();
-  scheduleMessageSync();
-  scheduleAccountSync();
-  setTimeout(() => {
-    if (shouldSync()) loadAccount();
-  }, 500);
+  setInterval(updateTurnElapsed, 1000);
 }
 
+function installLiveUpdates() {
+  const onError = (error) => {
+    if (!handleUnauthorized(error) && shouldSync()) renderTransientSyncError(error);
+  };
+  const messages = new RefreshScheduler(async () => {
+    if (!state.selectedId || state.selectedId === DRAFT_THREAD_ID) return true;
+    if (state.activeMessageRequest) return false;
+    return loadMessages(false);
+  }, { enabled: shouldSync, onError });
+  const threads = new RefreshScheduler(async () => {
+    if (state.threadLoading) return false;
+    const selectedId = state.selectedId;
+    await loadThreads();
+    if (state.selectedId !== selectedId || !state.lastMessagesData) messages.request({ immediate: true });
+  }, { wait: 1000, maxWait: 5000, minInterval: 3000, enabled: shouldSync, onError });
+  const channel = new UpdateChannel({
+    url: () => {
+      const id = state.selectedId && state.selectedId !== DRAFT_THREAD_ID ? state.selectedId : "";
+      return `/api/events?${new URLSearchParams({ threadId: id })}`;
+    },
+    headers: authHeaders,
+    onUnauthorized: () => lockApp(state.authToken ? t("accessCodeWrong") : t("enterAccessCode")),
+    onError,
+    onEvent: (event, data) => {
+      if (!shouldSync() || event === "ping") return;
+      if (event === "account.updated") {
+        applyAccountState(data);
+      } else if (event === "ready" || event === "context.changed") {
+        applyHomeContext(data);
+        threads.request({ immediate: true });
+        messages.request({ immediate: true });
+      } else if (event === "threads.changed") {
+        threads.request();
+      } else if (event === "messages.changed" && data.threadId === state.selectedId) {
+        messages.request();
+      }
+    }
+  });
+  state.startUpdates = () => { if (shouldSync()) channel.start(); };
+  state.restartUpdates = () => { if (shouldSync()) channel.restart(); };
+  state.stopUpdates = () => { channel.stop(); messages.reset(); threads.reset(); };
+  state.scheduleRefresh = (delay) => { threads.request({ delay }); messages.request({ delay }); };
+  state.onSelectionChange = () => {
+    messages.reset();
+    if (shouldSync()) channel.restart();
+  };
+  state.onHomeChanged = () => {
+    threads.reset();
+    messages.reset();
+    selectComposerThread(null);
+    renderAccount();
+    threads.request({ immediate: true });
+  };
+  window.addEventListener("online", state.restartUpdates);
+  window.addEventListener("pagehide", state.stopUpdates);
+  window.addEventListener("pageshow", () => { if (shouldSync()) channel.restart(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && shouldSync()) channel.restart(); });
+}
+
+installLiveUpdates();
 bootstrap();

@@ -25,6 +25,7 @@ function fixture({ database = true, stateRows = [], indexRows = [], ipcRows = []
     Date, Set, Map, Number, String,
     subagentInfo,
     threadsCache: null,
+    threadsCacheGeneration: 0,
     SLOW_POLL_REQUEST_MS: 5000,
     THREADS_STALE_CACHE_MS: 60000,
     refreshCodexHomeContext: async () => ({ home: "/test" }),
@@ -40,7 +41,9 @@ function fixture({ database = true, stateRows = [], indexRows = [], ipcRows = []
     logInfo: () => {},
     logError: () => {}
   };
-  return vm.runInNewContext(`${helpers}\n${loader}\nloadThreadsUncached`, context);
+  const load = vm.runInNewContext(`${helpers}\n${loader}\nloadThreadsUncached`, context);
+  load.fixtureContext = context;
+  return load;
 }
 
 test("internal threads stay excluded across state, index, IPC and preserved selections", async () => {
@@ -84,4 +87,17 @@ test("archived children remain reachable from the parent but never enter sidebar
   assert.equal(page.total, 1);
   assert.deepEqual(Array.from(page.threads, (row) => row.id), ["parent"]);
   assert.equal(page.selectedThread.id, "child");
+});
+
+test("a list read invalidated while in flight cannot repopulate the snapshot cache", async () => {
+  const load = fixture({ database: false });
+  let release;
+  load.fixtureContext.readSessionIndexRows = () => new Promise((resolve) => { release = resolve; });
+  const pending = load();
+  for (let i = 0; i < 10 && !release; i++) await Promise.resolve();
+  assert.equal(typeof release, "function");
+  load.fixtureContext.threadsCacheGeneration += 1;
+  release([{ id: "fixture" }]);
+  assert.equal((await pending).length, 1);
+  assert.equal(load.fixtureContext.threadsCache, null);
 });

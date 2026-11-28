@@ -4,7 +4,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 
 const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
-const helper = source.slice(source.indexOf("async function fetchJson("), source.indexOf("\nfunction syncDelay("));
+const helper = source.slice(source.indexOf("async function fetchJson("), source.indexOf("\nfunction nextBackoff("));
 
 function fixture(body, status = 200) {
   const unauthorized = [];

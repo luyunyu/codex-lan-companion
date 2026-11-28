@@ -104,7 +104,7 @@ test("unsupported Desktop creation falls back with the selected project and acco
   const fallbacks = [];
   let message = "no-client-found";
   const start = vm.runInNewContext(`${create}\nstartNewCodexThread`, {
-    codexPaths: () => ({ home: "/home" }),
+    codexPaths: () => ({ home: "/home" }), assertSendHome: async () => {},
     getCodexIpcClient: () => ({ ensureReady: async () => {}, protocol: { detected: false }, startConversation: async () => { throw new Error(message); } }),
     startNewCodexThreadViaAppServer: async (...args) => { fallbacks.push(args); return { threadId: "new" }; }
   });

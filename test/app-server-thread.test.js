@@ -279,3 +279,23 @@ test("native user-input requests stay pending, accept custom answers and resolve
     await assert.rejects(client.steerTurn(threadId, []), { status: 409 });
   } finally { await client.close(); }
 });
+
+test("queue receipts must confirm the exact client message and queue entry", async () => {
+  const client = new AppServerThreadClient({ ...options, ...fixture() });
+  const input = [{ type: "text", text: "continue" }, { type: "image", url: "data:image/png;base64,fixture" }];
+  try {
+    client.request = async (method, params) => {
+      assert.equal(method, "thread/queue/add");
+      assert.equal(params.threadId, threadId);
+      assert.deepEqual(params.input, input);
+      return { queuedSubmission: { id: "entry", clientUserMessageId: params.clientUserMessageId } };
+    };
+    assert.equal(await client.queueTurn(threadId, input), "entry");
+    client.request = async () => ({ queuedSubmission: { id: "entry", clientUserMessageId: "different" } });
+    await assert.rejects(client.queueTurn(threadId, input), { status: 502 });
+    client.request = async () => { throw Object.assign(new Error("Method not found"), { rpcCode: -32601 }); };
+    await assert.rejects(client.queueTurn(threadId, input), { status: 409, needsDesktopOwner: true });
+  } finally {
+    await client.close();
+  }
+});

@@ -13,6 +13,8 @@ import { readDesktopIpcVersions, desktopRequestEnvelope, desktopStartTurnParams,
 import { userInputRequest, validateUserInputAnswers, userInputReplyText, answeredUserInputIds, userInputResolved, userInputAnswered, desktopUserInputState, desktopPendingAsyncInputIds, desktopAsyncInputReplyMode } from "./lib/user-input-requests.js";
 import { desktopUserInput } from "./lib/desktop-user-input.js";
 import { readNativeSkills, assertAvailableSkillReferences } from "./lib/native-skills.js";
+import { startSharedQueuedTurn } from "./lib/shared-app-server.js";
+import { deliverThreadInput } from "./lib/thread-delivery.js";
 import { AppServerThreadClient } from "./lib/app-server-thread.js";
 import { readModelCatalog, readRolloutModelSettings, mergeModelSettings, validateModelSettings } from "./lib/model-settings.js";
 import { findSkillFiles, projectSkillRoots } from "./lib/skill-discovery.js";
@@ -22,6 +24,7 @@ import { ThreadStatusReader } from "./lib/thread-status.js";
 import { stripInjectedUserContext } from "./lib/user-message-content.js";
 import { readRolloutHistoryWindow, rolloutHistoryFiles } from "./lib/rollout-history.js";
 import { subagentInfo, sidebarThreadPage, childThreads, SessionMetadataReader } from "./lib/subagent-threads.js";
+import { UpdateNotifier } from "./lib/update-notifier.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -144,6 +147,9 @@ let threadsCache = null;
 let sessionRolloutPathCache = null;
 let accountInfoInFlight = null;
 let threadsInFlight = null;
+let threadsCacheGeneration = 0;
+let accountCacheGeneration = 0;
+let rolloutPathCacheGeneration = 0;
 
 function normalizeLogPath(pathname) {
   return String(pathname || "/").replace(/\/api\/threads\/[0-9a-fA-F-]{20,}\/messages$/, "/api/threads/:id/messages");
@@ -176,9 +182,9 @@ function summarizeSql(sql) {
 }
 
 function clearThreadsCache() {
+  threadsCacheGeneration += 1;
   threadsCache = null;
   threadsInFlight = null;
-  accountInfoInFlight = null;
 }
 
 process.on("uncaughtException", (error) => {
@@ -255,6 +261,7 @@ const userInputInFlight = new Set();
 const recentNotices = [];
 let codexIpcClient = null;
 const appServerClients = new Map();
+const threadSendsInFlight = new Set();
 const appServerThreadIds = new Set();
 let accountCache = null;
 let threadAccountCache = null;
@@ -270,6 +277,47 @@ let codexHomeState = {
   candidateCheckedAt: 0,
   changedAt: new Date().toISOString()
 };
+
+const updateNotifier = new UpdateNotifier({
+  getContext: async () => {
+    keepIpcWarm();
+    return refreshCodexHomeContext({ force: true, source: "events" });
+  },
+  readAccount: async () => {
+    // A read started before the invalidation may already have read old files.
+    if (accountInfoInFlight) await accountInfoInFlight.catch(() => {});
+    return getAccountInfo({ force: true, allowStale: false });
+  },
+  invalidate: ({ threads, rollouts }) => {
+    if (threads) clearThreadsCache();
+    if (rollouts) { rolloutPathCacheGeneration += 1; sessionRolloutPathCache = null; }
+  },
+  onError: (error) => logError(`[events] ${error?.message || error}`)
+});
+
+function trackThreadUpdates(thread, parentId = null) {
+  if (!thread?.rolloutPath) return;
+  let file;
+  try { file = resolveRolloutPath(thread.rolloutPath); } catch { return; }
+  const ids = [thread.id, parentId || subagentInfo(thread).parentId].filter(Boolean);
+  updateNotifier.track(file, ids);
+  const lifecycle = threadStatusReader.cache.get(file);
+  if (thread.status?.running && lifecycle) {
+    const lastActivity = Math.max(lifecycle.lastEntryAtMs || 0, lifecycle.mtimeMs || 0);
+    updateNotifier.setDeadlines(`list:${thread.id}`, [lastActivity + ACTIVE_TURN_STALE_MS + 1], ids);
+  } else updateNotifier.setDeadlines(`list:${thread.id}`, []);
+}
+
+function trackMessageUpdates(data) {
+  trackThreadUpdates(data.thread);
+  for (const child of data.thread?.subagents || []) trackThreadUpdates(child, data.thread.id);
+  const status = data.status;
+  const times = status?.thinking ? [
+    status.startedAtMs ? status.startedAtMs + 45001 : NaN,
+    Math.max(status.startedAtMs || 0, data.mtimeMs || 0) + ACTIVE_TURN_STALE_MS + 1
+  ] : [];
+  updateNotifier.setDeadlines(`messages:${data.thread.id}`, times, [data.thread.id]);
+}
 
 function rawDebugEventsLimit(value = 80) {
   const limit = Number(value);
@@ -566,6 +614,10 @@ async function getSkills(threadId, projectId = "") {
 }
 
 function clearHomeScopedCaches() {
+  accountCacheGeneration += 1;
+  rolloutPathCacheGeneration += 1;
+  sessionRolloutPathCache = null;
+  clearThreadsCache();
   accountCache = null;
   accountInfoInFlight = null;
   threadAccountCache = null;
@@ -821,6 +873,7 @@ class DesktopCodexIpcClient {
     if (this.ready) return this.ready;
     this.ready = this.connect().catch((error) => {
       this.close();
+      error.desktopIpcUnavailable = true;
       throw error;
     });
     return this.ready;
@@ -828,7 +881,7 @@ class DesktopCodexIpcClient {
 
   async connect() {
     if (process.platform !== "win32" && !existsSync(CODEX_IPC_SOCKET)) {
-      throw new Error(`Codex desktop IPC socket not found: ${CODEX_IPC_SOCKET}`);
+      throw Object.assign(new Error(`Codex Desktop IPC socket not found: ${CODEX_IPC_SOCKET}`), { desktopIpcUnavailable: true, status: 503 });
     }
     this.buffer = Buffer.alloc(0);
     this.pending.clear();
@@ -848,6 +901,10 @@ class DesktopCodexIpcClient {
       const socket = net.createConnection(CODEX_IPC_SOCKET);
       const fail = (error) => {
         socket.destroy();
+        if (error.code === "ECONNREFUSED" || error.code === "ENOENT") {
+          error.desktopIpcUnavailable = true;
+          error.status = 503;
+        }
         reject(error);
       };
       socket.once("connect", () => {
@@ -960,6 +1017,10 @@ class DesktopCodexIpcClient {
       message
     });
     if (this.events.length > 120) this.events.splice(0, this.events.length - 120);
+    if (!message.direction) {
+      const id = this.conversationIdFromMessage(message);
+      if (id) updateNotifier.mark({ threads: true, threadIds: [id] });
+    }
   }
 
   clearHomeScopedState() {
@@ -1209,7 +1270,7 @@ class DesktopCodexIpcClient {
   request(method, params = {}, { includeVersion = true, timeoutMs = 12000 } = {}) {
     return new Promise((resolve, reject) => {
       if (!this.socket?.writable) {
-        reject(new Error("Codex desktop IPC is not connected"));
+        reject(Object.assign(new Error("Codex desktop IPC is not connected"), { desktopIpcUnavailable: true }));
         return;
       }
       const requestId = randomUUID();
@@ -1585,6 +1646,7 @@ async function latestRolloutPaths(limit = 8) {
 
 async function readLatestRateLimits() {
   const rolloutPaths = await latestRolloutPaths();
+  for (const file of rolloutPaths) updateNotifier.track(file);
   for (const rolloutPath of rolloutPaths) {
     if (!existsSync(rolloutPath)) continue;
     const content = await fs.readFile(rolloutPath, "utf8");
@@ -1656,6 +1718,7 @@ async function findSessionRolloutPathsInDir(dir, home, depth = 0) {
 }
 
 async function readSessionRolloutPathMap() {
+  const generation = rolloutPathCacheGeneration;
   const homeState = await refreshCodexHomeContext();
   const { home, sessionsDir, archivedSessionsDir } = codexPaths(homeState.home);
   const cacheKey = `${homeState.home}:${homeState.version}`;
@@ -1673,7 +1736,7 @@ async function readSessionRolloutPathMap() {
     if (!existing || row.mtimeMs >= existing.mtimeMs) paths.set(row.id, row);
   }
   const value = new Map([...paths.entries()].map(([id, row]) => [id, row.rolloutPath]));
-  sessionRolloutPathCache = { key: cacheKey, cachedAt: now, value };
+  if (generation === rolloutPathCacheGeneration) sessionRolloutPathCache = { key: cacheKey, cachedAt: now, value };
   return value;
 }
 
@@ -1732,12 +1795,13 @@ function isGuardianThread(row) {
   return source?.subagent?.other === "guardian";
 }
 
-async function getAccountInfo() {
+async function getAccountInfo({ force = false, allowStale = true } = {}) {
   const now = Date.now();
-  if (accountCache && now - accountCache.cachedAt < ACCOUNT_CACHE_MS) return accountCache.value;
+  if (!force && accountCache && now - accountCache.cachedAt < ACCOUNT_CACHE_MS) return accountCache.value;
   if (accountInfoInFlight) return accountInfoInFlight;
 
-  accountInfoInFlight = (async () => {
+  const generation = accountCacheGeneration;
+  const work = (async () => {
     try {
       const profile = await readAuthProfile();
       const usage = await readLatestRateLimits();
@@ -1754,19 +1818,21 @@ async function getAccountInfo() {
         },
         usage
       };
+      if (generation !== accountCacheGeneration) throw Object.assign(new Error("Codex home changed; refresh account information."), { status: 409 });
       accountCache = { cachedAt: Date.now(), value };
       return value;
     } catch (error) {
-      if (accountCache && Date.now() - accountCache.cachedAt < ACCOUNT_STALE_CACHE_MS) {
+      if (allowStale && generation === accountCacheGeneration && accountCache && Date.now() - accountCache.cachedAt < ACCOUNT_STALE_CACHE_MS) {
         logError(`[cache:stale] GET /api/account using cached account after refresh failed: ${error?.message || error}`);
         return accountCache.value;
       }
       throw error;
     } finally {
-      accountInfoInFlight = null;
+      if (accountInfoInFlight === work) accountInfoInFlight = null;
     }
   })();
-  return accountInfoInFlight;
+  accountInfoInFlight = work;
+  return work;
 }
 
 async function getProjectContext() {
@@ -1898,6 +1964,7 @@ async function hydrateThreadSources(rows) {
 }
 
 async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) {
+  const generation = threadsCacheGeneration;
   const loadStartedAt = Date.now();
   const timings = [];
   const markTiming = (label, startedAt) => timings.push(`${label}=${Date.now() - startedAt}ms`);
@@ -1984,7 +2051,7 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
     if (elapsedMs > SLOW_POLL_REQUEST_MS) {
       logInfo(`[threads:slow] loadThreadsUncached ${elapsedMs}ms rows=${value.length} ${timings.join(" ")}`);
     }
-    threadsCache = { key: preserveKey, cachedAt: Date.now(), value };
+    if (generation === threadsCacheGeneration) threadsCache = { key: preserveKey, cachedAt: Date.now(), value };
     return value;
   } catch (error) {
     if (threadsCache?.key === preserveKey && Date.now() - threadsCache.cachedAt < THREADS_STALE_CACHE_MS) {
@@ -2001,7 +2068,7 @@ async function findThread(id) {
     null;
   const sessionIndexTitles = await readSessionIndexTitleMap();
   const rows = await runSqlJson(`
-    SELECT id, title, rollout_path AS rolloutPath, updated_at_ms AS updatedAtMs, cwd
+    SELECT id, title, rollout_path AS rolloutPath, updated_at_ms AS updatedAtMs, cwd, archived
     FROM threads
     WHERE id = '${sqlString(id)}'
     LIMIT 1;
@@ -2665,6 +2732,7 @@ function recordNotice(threadId, { severity = "info", title = "", content = "", s
   };
   recentNotices.push(notice);
   if (recentNotices.length > 120) recentNotices.splice(0, recentNotices.length - 120);
+  updateNotifier.mark({ threadIds: [threadId] });
   return notice;
 }
 
@@ -2755,6 +2823,7 @@ function createRolloutParseState(stat, nowMs) {
     lineNumber: 0,
     activeTurn: null,
     latestTurn: null,
+    turns: [],
     openTurns: new Map(),
     lastEntryAtMs: Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : nowMs,
     assistantMessagesByTurn: new Map()
@@ -2801,11 +2870,24 @@ function parseRolloutLine(line, state, sourceOffset) {
       }
       if (isTurnEndEvent(entry.payload)) {
         const turnId = entry.payload.turn_id || state.activeTurn?.turnId || null;
-        const durationMs = Number(entry.payload.duration_ms);
+        const explicitDurationMs = entry.payload.duration_ms == null ? NaN : Number(entry.payload.duration_ms);
+        const startedAtMs = state.openTurns.get(turnId)?.startedAtMs ?? (state.activeTurn?.turnId === turnId ? state.activeTurn?.startedAtMs : null);
         const completedAtMs = Number(entry.payload.completed_at) ? Number(entry.payload.completed_at) * 1000 : Date.parse(entry.timestamp);
+        state.turns.push({
+          turnId, startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : null,
+          completedAtMs: Number.isFinite(completedAtMs) ? completedAtMs : null,
+          durationMs: Number.isFinite(explicitDurationMs) && explicitDurationMs >= 0 ? explicitDurationMs
+            : Number.isFinite(startedAtMs) && Number.isFinite(completedAtMs) ? Math.max(0, completedAtMs - startedAtMs) : null,
+          status: entry.payload.type === "task_complete" ? "completed" : "interrupted",
+          timestamp: entry.timestamp, sourceOffset, lineNumber: state.lineNumber
+        });
         if (turnId && state.assistantMessagesByTurn.has(turnId)) {
           const message = state.assistantMessagesByTurn.get(turnId);
+          const durationMs = Number.isFinite(explicitDurationMs) && explicitDurationMs >= 0
+            ? explicitDurationMs
+            : Number.isFinite(startedAtMs) && Number.isFinite(completedAtMs) ? Math.max(0, completedAtMs - startedAtMs) : NaN;
           if (Number.isFinite(durationMs)) message.durationMs = durationMs;
+          message.turnStatus = entry.payload.type === "task_complete" ? "completed" : "interrupted";
           if (Number.isFinite(completedAtMs)) message.completedAtMs = completedAtMs;
         }
         if (turnId) state.openTurns.delete(turnId);
@@ -2898,6 +2980,7 @@ function rolloutResultFromState({ filePath, stat, nowMs, state, partial = false 
   const activeTurnWaitMs = visibleActiveTurn?.startedAtMs ? nowMs - visibleActiveTurn.startedAtMs : 0;
   return {
     chatSource,
+    turns: state.turns,
     meta: state.meta,
     contextUsage: state.contextUsage,
     file: filePath,
@@ -2956,11 +3039,47 @@ async function parseRolloutTail(filePath, stat, limit, nowMs, before = null) {
     result = rolloutResultFromState({ filePath, stat, nowMs, state, partial: window.startOffset > 0 });
     cursor = window.startOffset;
   } while (cursor > 0 && result.messages.filter((message) => message.role === "user" || message.role === "assistant").length < normalizedLimit);
-  if (before == null && result.partial && !result.status.thinking) {
+  // Recover lifecycle starts only, within a fixed budget, without expanding the
+  // displayed message window. This also works across paginated rollout files.
+  const missingStarts = result.turns.filter((turn) => turn.durationMs == null);
+  let lifecycleCursor = window.startOffset;
+  let scanRemaining = 12 * 1024 * 1024;
+  while (missingStarts.length && lifecycleCursor > 0 && scanRemaining > 0) {
+    const older = await readRolloutHistoryWindow(filePath, {
+      before: lifecycleCursor, size: stat.size, files: stat.historyFiles,
+      maxBytes: Math.min(maxBytes, scanRemaining),
+      mapLine: (line) => {
+        try {
+          const entry = JSON.parse(line);
+          return entry.type === "event_msg" && entry.payload?.type === "task_started" ? entry : null;
+        } catch { return null; }
+      }
+    });
+    for (const { line: entry, offset } of older.entries.slice().reverse()) {
+      for (let index = missingStarts.length - 1; index >= 0; index--) {
+        const turn = missingStarts[index];
+        if (offset >= turn.sourceOffset || (turn.turnId && entry.payload.turn_id !== turn.turnId)) continue;
+        const start = Number(entry.payload.started_at) ? Number(entry.payload.started_at) * 1000 : Date.parse(entry.timestamp);
+        if (!Number.isFinite(start) || !Number.isFinite(turn.completedAtMs)) continue;
+        turn.startedAtMs = start;
+        turn.durationMs = Math.max(0, turn.completedAtMs - start);
+        missingStarts.splice(index, 1);
+      }
+    }
+    const scanned = lifecycleCursor - older.startOffset;
+    if (scanned <= 0) break;
+    scanRemaining -= scanned;
+    lifecycleCursor = older.startOffset;
+  }
+  if (before == null && result.partial && !result.status.startedAtMs) {
     // The message window may omit task_started; reuse the sidebar's bounded
     // lifecycle reader without retaining or exposing tool records.
     const lifecycle = await threadStatusReader.read(filePath, nowMs);
-    if (lifecycle.running === true) result.status.thinking = true;
+    if (lifecycle.running === true) {
+      result.status.thinking = true;
+      result.status.turnId = lifecycle.turnId;
+      result.status.startedAtMs = lifecycle.startedAtMs;
+    }
   }
   return {
     ...result,
@@ -3282,7 +3401,7 @@ async function getModels(threadId = "") {
 }
 
 async function sendToCodex(text, threadId, images = [], { newThread = false, projectId = "", model, effort, steer = false } = {}) {
-  await refreshCodexHomeContext({ source: "send" });
+  const { home } = await refreshCodexHomeContext({ source: "send" });
   if (!ALLOW_WRITE) {
     const err = new Error("Read-only mode is enabled. Restart without --readonly to send messages to Codex Desktop.");
     err.status = 403;
@@ -3314,6 +3433,7 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
       throw err;
     }
     const project = projectId ? await resolveNewThreadProject(projectId) : null;
+    await assertSendHome(home);
     const result = await startNewCodexThread(trimmed, project, settings);
     threadsCache = null;
     return {
@@ -3341,113 +3461,79 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
     throw err;
   }
 
-  if (steer) {
-    const localClient = appServerClients.get(targetThreadId);
-    const response = localClient?.active.has(targetThreadId)
-      ? await localClient.steerTurn(targetThreadId, desktopUserInput(trimmed, normalizedImages))
-      : await getCodexIpcClient().request("thread-follower-steer-turn", desktopSteerTurnParams(
-        targetThreadId, desktopUserInput(trimmed, normalizedImages), randomUUID(), { text: trimmed, cwd: targetThread.cwd }
-      ));
-    return { ok: true, mode: localClient?.active.has(targetThreadId) ? "app-server" : "desktop-ipc", threadId: targetThreadId,
-      turnId: response?.turnId || response?.result?.result?.turnId || null, sentAt: new Date().toISOString() };
+  const key = JSON.stringify([home, targetThreadId]);
+  if (threadSendsInFlight.has(key)) {
+    throw Object.assign(new Error("A message is already being submitted for this conversation."), { status: 409 });
   }
-
-  if (await isAppServerThread(targetThread)) {
-    const home = codexPaths().home;
-    const client = await getLocalAppServerClient(home, targetThreadId);
-    // Resuming sends no input. A writer conflict does not prove that Desktop
-    // has an IPC owner; try its existing route without navigating a window.
-    try { await client.resumeThread(targetThreadId); } catch (error) {
-      await client.close();
-      if (!/writer|already.*(load|open|use)|locked/i.test(error.message || "")) throw error;
-      if ((await refreshCodexHomeContext({ source: "send" })).home !== home) {
-        throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
-      }
-      let response;
-      try {
-        response = await getCodexIpcClient().startTurn(targetThreadId, trimmed, normalizedImages, settings);
-      } catch (ipcError) {
-        if (!isNoOpenOwnerError(ipcError)) throw ipcError;
-        logInfo("[send:owner-unavailable] App Server resume hit a writer conflict; Desktop IPC found no available owner.");
-        const err = new Error("This conversation is held by another Codex process, but no Desktop IPC receiver is available. This can happen after opening it in Codex remote. Continue there, or use another conversation in Companion.", {
-          cause: new AggregateError([error, ipcError], "App Server resume and Desktop IPC fallback failed")
-        });
-        err.status = 409;
-        recordNotice(targetThreadId, { severity: "error", title: "Send failed", content: err.message, source: "send" });
-        throw err;
-      }
-      return { ok: true, mode: "desktop-ipc", threadId: targetThreadId,
-        images: normalizedImages.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
-        turnId: response?.result?.result?.turn?.id || null, sentAt: new Date().toISOString() };
-    }
-    if ((await refreshCodexHomeContext({ source: "send" })).home !== home) {
-      await client.close();
-      throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
-    }
-    const response = await client.startTurn(targetThreadId, desktopUserInput(trimmed, normalizedImages), settings);
-    return { ok: true, mode: "app-server", threadId: targetThreadId,
-      images: normalizedImages.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
-      turnId: response.turn?.id || null, sentAt: new Date().toISOString() };
-  }
-
-  let result;
+  threadSendsInFlight.add(key);
   try {
-    result = await getCodexIpcClient().startTurn(targetThreadId, trimmed, normalizedImages, settings);
-  } catch (error) {
-    const noticeMessage = error?.message || "Codex Desktop rejected the message.";
-    if (isNoOpenOwnerError(error)) {
-      try {
+    const input = desktopUserInput(trimmed, normalizedImages);
+    const localFirst = appServerClients.has(targetThreadId) || (!steer && await isAppServerThread(targetThread));
+    const result = await deliverThreadInput({
+      threadId: targetThreadId, input, settings, steer, localFirst,
+      assertHome: () => assertSendHome(home),
+      startQueuedTurn: (entry) => startSharedQueuedTurn(home, targetThreadId, entry, () => assertSendHome(home)),
+      sendDesktop: async () => {
+        const ipc = getCodexIpcClient();
+        await ipc.ensureReady();
+        await assertSendHome(home);
+        const method = steer ? "thread-follower-steer-turn" : "thread-follower-start-turn";
+        if (ipc.protocol.detected && ipc.protocol.versions[method] == null) {
+          throw Object.assign(new Error("Desktop does not expose the requested send method."), { desktopIpcUnavailable: true });
+        }
+        return steer ? ipc.request(method, desktopSteerTurnParams(
+          targetThreadId, input, randomUUID(), { text: trimmed, cwd: targetThread.cwd }
+        )) : ipc.startTurn(targetThreadId, trimmed, normalizedImages, settings);
+      },
+      openLegacyOwner: async () => {
         const openedAt = Date.now();
         await openCodexUrl(`codex://threads/${encodeURIComponent(targetThreadId)}`);
         await getCodexIpcClient().waitForConversationEvent(targetThreadId, { sinceMs: openedAt, timeoutMs: 6000 });
-        await sleep(500);
-        result = await getCodexIpcClient().startTurn(targetThreadId, trimmed, normalizedImages, settings);
-      } catch (retryError) {
-        const retryMessage = retryError?.message ? ` Last IPC error: ${retryError.message}.` : "";
-        const err = new Error(`Codex Desktop has no open owner for this thread. I tried opening the target conversation; wait for it to finish opening in Codex Desktop, then send again.${retryMessage}`);
-        err.status = 409;
-        recordNotice(targetThreadId, {
-          severity: "error",
-          title: "Send failed",
-          content: err.message,
-          source: "send"
-        });
-        throw err;
+      },
+      openLocal: async (desktopError) => {
+        if (!targetThread.rolloutPath && desktopError && isNoOpenOwnerError(desktopError)) {
+          throw Object.assign(new Error("Desktop has no open receiver for this conversation."), { status: 409, needsDesktopOwner: true });
+        }
+        if (!appServerClients.has(targetThreadId)) {
+          await checkLocalThreadFallback(targetThread, home, desktopError || Object.assign(new Error("Cannot verify the local conversation."), { status: 409 }));
+        }
+        await assertSendHome(home);
+        return getLocalAppServerClient(home, targetThreadId);
       }
-    } else if (isIpcTimeoutError(error)) {
-      try {
-        await sleep(750);
-        result = await getCodexIpcClient().startTurn(targetThreadId, trimmed, normalizedImages, settings);
-      } catch (retryError) {
-        const retryMessage = retryError?.message || noticeMessage;
-        const err = new Error(`Codex Desktop did not respond to the send request in time. Check that the target conversation is open and try again. Last IPC error: ${retryMessage}`);
-        err.status = 503;
-        recordNotice(targetThreadId, {
-          severity: "error",
-          title: "Send timed out",
-          content: err.message,
-          source: "send"
-        });
-        throw err;
-      }
-    } else {
-      recordNotice(targetThreadId, {
-        severity: noticeSeverity(error?.ipcMessage || { type: "error", message: noticeMessage }, "error"),
-        title: noticeTitle(error?.ipcMessage || { type: "error", message: noticeMessage }, "error"),
-        content: noticeMessage,
-        source: "send"
-      });
-      throw error;
-    }
+    });
+    return { ok: true, ...result, threadId: targetThreadId,
+      images: normalizedImages.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
+      sentAt: new Date().toISOString() };
+  } catch (error) {
+    if (codexPaths().home === home) recordNotice(targetThreadId, { severity: "error", title: "Send failed", content: error.message, source: "send" });
+    throw error;
+  } finally {
+    threadSendsInFlight.delete(key);
   }
-  return {
-    ok: true,
-    mode: "desktop-ipc",
-    threadId: targetThreadId,
-    images: normalizedImages.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
-    turnId: result?.result?.turn?.id || result?.result?.turnId || null,
-    sentAt: new Date().toISOString()
-  };
+}
+
+async function assertSendHome(home) {
+  if ((await refreshCodexHomeContext({ source: "send" })).home !== home) {
+    throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
+  }
+}
+
+async function checkLocalThreadFallback(thread, home, desktopError) {
+  await assertSendHome(home);
+  const relative = path.relative(home, resolveRolloutPath(thread.rolloutPath) || home);
+  if (!relative.startsWith(`sessions${path.sep}`) || isArchivedThread(thread)) throw desktopError;
+
+  const [filePath, realHome] = await Promise.all([
+    fs.realpath(path.join(home, relative)).catch(() => null),
+    fs.realpath(home)
+  ]);
+  if (!filePath?.startsWith(path.join(realHome, "sessions") + path.sep)) throw desktopError;
+  const metadata = await sessionMetadataReader.read(filePath);
+  if (metadata.id !== thread.id || subagentInfo(metadata).isSubagent || subagentInfo(thread).isSubagent) throw desktopError;
+  const filter = await readThreadAccountFilter([thread.id]);
+  if (filter?.mappedThreadIds.has(thread.id) && !filter.allowedThreadIds.has(thread.id)) {
+    throw Object.assign(new Error("This conversation belongs to another Codex account."), { status: 409 });
+  }
 }
 
 function conversationIdFromStartConversation(response) {
@@ -3466,8 +3552,12 @@ async function getLocalAppServerClient(home = codexPaths().home, threadId = "") 
   if (client?.closing) await client.exited;
   if (!client || client.closed || client.failure) {
     if (client) await client.close();
+    if (codexPaths().home !== home) throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
     client = new AppServerThreadClient({
       cli: CODEX_CLI, home, cwd: process.cwd(),
+      onChange: (id) => {
+        if (id && codexPaths().home === home) updateNotifier.mark({ threads: true, threadIds: [id] });
+      },
       onNotice: (id, content) => {
         if (codexPaths().home === home) recordNotice(id, { severity: "error", title: "Codex execution failed", content, source: "app-server" });
       }
@@ -3484,24 +3574,7 @@ async function getLocalAppServerClient(home = codexPaths().home, threadId = "") 
 async function isAppServerThread(thread) {
   if (appServerThreadIds.has(thread.id)) return true;
   const filePath = resolveRolloutPath(thread.rolloutPath);
-  if (!filePath) return false;
-  let file;
-  try {
-    file = await fs.open(filePath, "r");
-    const buffer = Buffer.alloc(64 * 1024);
-    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-    const firstLine = buffer.subarray(0, bytesRead).toString("utf8").split("\n")[0];
-    const record = JSON.parse(firstLine);
-    if (record.type === "session_meta" && record.payload?.originator === "codex_lan_companion") {
-      appServerThreadIds.add(thread.id);
-      return true;
-    }
-  } catch {
-    // Missing or incompatible metadata keeps the existing Desktop route.
-  } finally {
-    await file?.close();
-  }
-  return false;
+  return (await sessionMetadataReader.read(filePath)).originator === "codex_lan_companion";
 }
 
 async function startNewCodexThread(text, project = null, settings = {}) {
@@ -3519,14 +3592,15 @@ async function startNewCodexThread(text, project = null, settings = {}) {
   }
   // Modern Desktop has removed the legacy creation method. Do not wait for
   // request discovery to time out when the installed protocol proves it absent.
-  if (client.protocol.detected && (client.protocol.versions["thread-follower-start-turn"] ?? 0) >= 2
+  if (client.protocol.detected && client.protocol.versions["thread-follower-start-turn"] !== 1
     && !Object.hasOwn(client.protocol.versions, "start-conversation")) {
     return startNewCodexThreadViaAppServer(text, project, home, settings);
   }
   try {
+    await assertSendHome(home);
     const response = await client.startConversation(text, [], project, settings);
     const threadId = conversationIdFromStartConversation(response);
-    if (!threadId) throw new Error(`Codex Desktop did not return a conversation id. ${compact(response, 1200)}`);
+    if (!threadId) throw new Error("Codex Desktop did not confirm the new conversation ID. Check Desktop before sending again.");
     return { threadId, turnId: turnIdFromStartConversation(response), source: "desktop-ipc" };
   } catch (error) {
     // A timeout can hide successful creation; never retry that request.
@@ -3608,10 +3682,6 @@ async function openCodexUrl(url) {
 function isNoOpenOwnerError(error) {
   const message = String(error?.message || "");
   return message === "no-client-found" || message.includes("thread-role-timeout");
-}
-
-function isIpcTimeoutError(error) {
-  return /timed out/i.test(String(error?.message || ""));
 }
 
 async function interruptCodex(threadId) {
@@ -3975,6 +4045,7 @@ const server = http.createServer(async (req, res) => {
   const requestStartedAt = performance.now();
   const requestMethod = req.method || "UNKNOWN";
   res.once("finish", () => {
+    if (url.pathname === "/api/events" && res.statusCode === 200) return;
     const durationMs = Math.round(performance.now() - requestStartedAt);
     if (res.statusCode >= 400 || durationMs >= slowRequestThresholdMs(requestMethod, url.pathname)) {
       const level = res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "slow";
@@ -3987,6 +4058,13 @@ const server = http.createServer(async (req, res) => {
     }
   });
   try {
+    if (req.method === "GET" && url.pathname === "/api/events") {
+      if (!requireAuthorized(req, res, url)) return;
+      const threadId = url.searchParams.get("threadId") || "";
+      if (threadId && !/^[0-9a-fA-F-]{20,}$/.test(threadId)) throw Object.assign(new Error("Invalid thread id"), { status: 400 });
+      await updateNotifier.subscribe(res, { threadId, authorized: () => isAuthorized(req, url) });
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/api/local-image") {
       if (!requireAuthorized(req, res, url)) return;
       await serveLocalImage(res, url.searchParams.get("path"));
@@ -4048,7 +4126,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/send") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req, MAX_SEND_BODY_BYTES);
-      sendJson(res, 200, await sendToCodex(body.message, body.threadId, body.images, { newThread: Boolean(body.newThread), projectId: body.projectId, model: body.model, effort: body.effort, steer: body.steer === true }));
+      const result = await sendToCodex(body.message, body.threadId, body.images, { newThread: Boolean(body.newThread), projectId: body.projectId, model: body.model, effort: body.effort, steer: body.steer === true });
+      updateNotifier.mark({ threads: true, threadIds: [result.threadId] });
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/new-thread") {
@@ -4064,25 +4144,33 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/interrupt") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req);
-      sendJson(res, 200, await interruptCodex(body.threadId));
+      const result = await interruptCodex(body.threadId);
+      updateNotifier.mark({ threads: true, threadIds: [body.threadId || result.threadId] });
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/user-input") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req);
-      sendJson(res, 200, await respondToUserInput(body));
+      const result = await respondToUserInput(body);
+      updateNotifier.mark({ threads: true, threadIds: [body.threadId] });
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/approval") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req);
-      sendJson(res, 200, await respondToApproval(body));
+      const result = await respondToApproval(body);
+      updateNotifier.mark({ threads: true, threadIds: [body.threadId || result.threadId] });
+      sendJson(res, 200, result);
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/account") {
       if (!requireAuthorized(req, res, url)) return;
       const homeState = await refreshCodexHomeContext({ source: "account" });
-      sendJson(res, 200, { ...(await getAccountInfo()), codexHome: homeState.home, codexHomeVersion: homeState.version });
+      const account = await getAccountInfo();
+      if ((await refreshCodexHomeContext()).version !== homeState.version) throw Object.assign(new Error("Codex home changed; refresh account information."), { status: 409 });
+      sendJson(res, 200, { ...account, codexHome: homeState.home, codexHomeVersion: homeState.version });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/models") {
@@ -4117,6 +4205,10 @@ const server = http.createServer(async (req, res) => {
       const page = await addThreadStatuses(sidebarThreadPage(withThreadProjects(rows, context, context.memberships), pageOptions, threadPage));
       const currentHome = await refreshCodexHomeContext();
       const homeChanged = currentHome.version !== homeState.version;
+      if (!homeChanged) {
+        for (const thread of page.threads) trackThreadUpdates(thread);
+        trackThreadUpdates(page.selectedThread);
+      }
       sendJson(res, 200, {
         ...(homeChanged ? threadPage([], pageOptions) : page),
         projects: homeChanged ? [] : context.projects,
@@ -4135,6 +4227,7 @@ const server = http.createServer(async (req, res) => {
         error.status = 409;
         throw error;
       }
+      if (url.searchParams.get("before") == null) trackMessageUpdates(data);
       sendJson(res, 200, data);
       return;
     }
@@ -4145,6 +4238,7 @@ const server = http.createServer(async (req, res) => {
     await serveStatic(res, decodeURIComponent(url.pathname));
   } catch (error) {
     logError(`[http:error] ${requestMethod} ${url.pathname}: ${error?.stack || error?.message || String(error)}`);
+    if (res.headersSent) { res.destroy(); return; }
     sendJson(res, error.status || 500, { error: error.message || "Internal server error", ...(error.threadId ? { threadId: error.threadId } : {}) });
   }
 });
@@ -4153,6 +4247,7 @@ let shuttingDown = false;
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  updateNotifier.close();
   logInfo(`[shutdown] Received ${signal}; closing HTTP server and IPC client.`);
   const closeServer = new Promise((resolve) => {
     if (!server.listening) {

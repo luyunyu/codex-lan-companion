@@ -2626,3 +2626,20 @@ h2 {
   font-size: 11px;
   line-height: 1.5;
 }
+
+.turn-summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.4rem 0.8rem;
+  margin: 0.5rem 0 1.25rem;
+  padding: 0.6rem 1rem;
+  color: var(--muted);
+  font-size: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.turn-summary strong {
+  color: var(--text);
+  font-weight: 600;
+}

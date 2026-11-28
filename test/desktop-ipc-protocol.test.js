@@ -48,6 +48,12 @@ test("version discovery reads an ASAR table without running bundled JavaScript",
     const archive = path.join(directory, "app.asar");
     await fs.writeFile(archive, Buffer.concat([prefix, json, source]));
     assert.deepEqual(await readDesktopIpcVersions(archive), { "thread-owner-discovery": 1, "thread-follower-start-turn": 2 });
+    const queueSource = Buffer.from('const submit = "thread/queue/add";');
+    const queueHeader = Buffer.from(JSON.stringify({ files: { ".vite": { files: { build: { files: { "app-server-host.js": { size: queueSource.length, offset: "0" } } } } } } }));
+    prefix.writeUInt32LE(queueHeader.length + 8, 4);
+    prefix.writeUInt32LE(queueHeader.length, 12);
+    await fs.writeFile(archive, Buffer.concat([prefix, queueHeader, queueSource]));
+    assert.deepEqual(await readDesktopIpcVersions(archive), {});
     await fs.writeFile(archive, Buffer.from("short"));
     assert.equal(await readDesktopIpcVersions(archive), null);
   } finally {

@@ -573,3 +573,77 @@ test("paginated Desktop rollouts load older files across dates with stable histo
   await fs.appendFile(oldFile, "\n");
   assert.notEqual((await getMessages("fixture")).historyFileId, identity);
 });
+
+test("turn completion and interruption infer fixed duration from lifecycle timestamps", async (t) => {
+  for (const type of ["task_complete", "turn_aborted"]) {
+    const row = (timestamp, payload) => JSON.stringify({ timestamp, type: "event_msg", payload }) + "\n";
+    const initial = row("2026-11-16T00:00:00Z", { type: "task_started", turn_id: "timed" })
+      + row("2026-11-16T00:00:02Z", { type: "user_message", message: "start" })
+      + row("2026-11-16T00:00:10Z", { type: "agent_message", message: "done", phase: "final_answer" });
+    const { file } = await fixture(t, initial + row("2026-11-16T00:00:15Z", { type, turn_id: "timed" }));
+    const { getMessages } = serverFixture(file);
+    const result = await getMessages("fixture");
+    const message = result.messages.find((item) => item.role === "assistant");
+    assert.equal(message.durationMs, 15000);
+    assert.equal(message.turnStatus, type === "task_complete" ? "completed" : "interrupted");
+    await fs.appendFile(file, row("2026-11-16T00:00:16Z", { type, turn_id: "timed", duration_ms: 0 }));
+    assert.equal((await getMessages("fixture")).messages.find((item) => item.role === "assistant").durationMs, 0);
+  }
+});
+
+test("message tails recover the running turn's original start without loading old messages", async (t) => {
+  const startedAt = new Date().toISOString();
+  const entry = (payload) => JSON.stringify({ timestamp: startedAt, type: "event_msg", payload }) + "\n";
+  const { file } = await fixture(t, entry({ type: "task_started", turn_id: "long" })
+    + JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: "x".repeat(20000) } }) + "\n"
+    + Array.from({ length: 45 }, (_, i) => entry({ type: "agent_message", message: `progress ${i}` })).join(""));
+  const result = await serverFixture(file).getMessages("fixture");
+  assert.equal(result.status.thinking, true);
+  assert.equal(result.status.turnId, "long");
+  assert.equal(result.status.startedAtMs, Date.parse(startedAt));
+});
+
+test("completed turn summaries survive refresh for event and response-only subagent output", async (t) => {
+  const row = (timestamp, type, payload) => JSON.stringify({ timestamp, type, payload }) + "\n";
+  for (const responseOnly of [false, true]) {
+    const { file } = await fixture(t,
+      row("2026-11-23T00:00:00Z", "event_msg", { type: "task_started", turn_id: "child-turn" })
+      + row("2026-11-23T00:00:10Z", responseOnly ? "response_item" : "event_msg", responseOnly
+        ? { type: "message", role: "assistant", content: [{ type: "output_text", text: "child done" }] }
+        : { type: "agent_message", message: "child done" })
+      + row("2026-11-23T00:01:23Z", "event_msg", { type: "task_complete", turn_id: "child-turn" }));
+    for (let refresh = 0; refresh < 2; refresh++) {
+      const result = await serverFixture(file).getMessages("child");
+      assert.equal(result.status.thinking, false);
+      assert.equal(result.turns.length, 1);
+      assert.equal(result.turns[0].durationMs, 83000);
+      assert.equal(result.turns[0].status, "completed");
+      assert.ok(result.turns[0].sourceOffset > result.messages.at(-1).sourceOffset);
+    }
+  }
+});
+
+test("interruption before any assistant output still returns its duration", async (t) => {
+  const row = (seconds, payload) => JSON.stringify({ timestamp: `2026-11-23T00:00:${seconds}Z`, type: "event_msg", payload }) + "\n";
+  const { file } = await fixture(t, row("00", { type: "task_started", turn_id: "stop" })
+    + row("12", { type: "turn_aborted", turn_id: "stop" }));
+  const result = await serverFixture(file).getMessages("fixture");
+  assert.equal(result.messages.length, 0);
+  assert.equal(result.turns[0].durationMs, 12000);
+  assert.equal(result.turns[0].status, "interrupted");
+});
+
+test("cold completed turns recover starts outside the message window and keep separate durations", async (t) => {
+  const row = (seconds, payload) => JSON.stringify({ timestamp: `2026-11-23T00:00:${seconds}Z`, type: "event_msg", payload }) + "\n";
+  const { file } = await fixture(t, row("00", { type: "task_started", turn_id: "long-child" })
+    + JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: "x".repeat(20000) } }) + "\n"
+    + Array.from({ length: 45 }, (_, index) => row("10", { type: "agent_message", message: `update ${index}` })).join("")
+    + row("20", { type: "task_complete", turn_id: "long-child" })
+    + row("21", { type: "task_started", turn_id: "second" })
+    + row("24", { type: "task_complete", turn_id: "second", duration_ms: 0 }));
+  const result = await serverFixture(file).getMessages("child");
+  assert.equal(result.messages.length, 40, "timing recovery must not expand the message page");
+  assert.equal(result.turns[0].durationMs, 20000);
+  assert.equal(result.turns[1].durationMs, 0, "explicit duration takes priority");
+  assert.equal(result.turns[0].turnId, "long-child");
+});

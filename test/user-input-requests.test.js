@@ -1,3 +1,4 @@
+import { deliverThreadInput } from "../lib/thread-delivery.js";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -109,9 +110,9 @@ test("running composer sends use steering, preserve inherited settings and never
   const calls = [];
   const sendSource = source.slice(source.indexOf("async function sendToCodex("), source.indexOf("\nasync function startNewCodexThread("));
   const send = vm.runInNewContext(`${sendSource}\nsendToCodex`, {
-    ALLOW_WRITE: true, refreshCodexHomeContext: async () => ({}), normalizeSendImages: () => [],
+    ALLOW_WRITE: true, refreshCodexHomeContext: async () => ({}), codexPaths: () => ({ home: "/fixture" }), normalizeSendImages: () => [],
     desktopUserInput, desktopSteerTurnParams, randomUUID: () => "message", findThread: async () => ({ id: "thread", cwd: "/fixture" }),
-    appServerClients: new Map(), getCodexIpcClient: () => ({ request: async (...args) => { calls.push(args); throw new Error("turn finished"); } }),
+    deliverThreadInput, threadSendsInFlight: new Set(), recordNotice() {}, appServerClients: new Map(), getCodexIpcClient: () => ({ protocol: { detected: false }, ensureReady: async () => {}, request: async (...args) => { calls.push(args); throw new Error("turn finished"); } }),
     getModels: () => { throw new Error("steering must inherit current settings"); }
   });
   await assert.rejects(send("Supplement", "thread", [], { steer: true, model: "ignored" }), /turn finished/);

@@ -8,13 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import WebSocket from "ws";
 import { AppServerThreadClient } from "../lib/app-server-thread.js";
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // All sessions, credentials and model responses are disposable fixtures. No cloud calls.
-test("real CLI and authenticated API create and run silently with project instructions, including after restart", {
-  skip: !process.env.CODEX_LAN_TEST_CLI, timeout: 20000
+test("real CLI creates, resumes and delivers queued replies to both Desktop- and Companion-origin conversations", {
+  skip: !process.env.CODEX_LAN_TEST_CLI, timeout: 55000
 }, async (t) => {
   const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "clc-background-api-")));
   const cwd = path.join(home, "项目 空格");
@@ -28,11 +29,15 @@ test("real CLI and authenticated API create and run silently with project instru
   const openMarker = path.join(home, "open-called");
   await fs.writeFile(path.join(bin, "open"), `#!/bin/sh\ntouch '${openMarker}'\n`, { mode: 0o755 });
 
+  let releaseActiveTurn;
+  const activeTurnGate = new Promise((resolve) => { releaseActiveTurn = resolve; });
+  t.after(releaseActiveTurn);
   const modelInputs = [];
   const model = http.createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
     modelInputs.push(JSON.parse(body));
+    if (body.includes("Hold the fixture turn")) await activeTurnGate;
     const item = { id: "fixture-message", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "Fixture reply" }] };
     const response = { id: "fixture-response", object: "response", status: "completed", output: [item], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -51,6 +56,19 @@ test("real CLI and authenticated API create and run silently with project instru
   await fs.writeFile(path.join(home, "config.toml"), `model = "fixture-model"\nmodel_provider = "fixture"\n[model_providers.fixture]\nname = "Fixture"\nbase_url = "http://127.0.0.1:${model.address().port}/v1"\nwire_api = "responses"\nrequires_openai_auth = false\n`);
 
   const cli = process.env.CODEX_LAN_TEST_CLI;
+  const fixtureCli = path.join(bin, "codex");
+  await fs.symlink(path.resolve(cli), fixtureCli);
+  async function installDesktopBundle(name, source) {
+    const code = Buffer.from(source);
+    const header = Buffer.from(JSON.stringify({
+      files: { ".vite": { files: { build: { files: { [name]: { size: code.length, offset: "0" } } } } } }
+    }));
+    const prefix = Buffer.alloc(16);
+    prefix.writeUInt32LE(header.length + 8, 4);
+    prefix.writeUInt32LE(header.length, 12);
+    await fs.writeFile(path.join(bin, "app.asar"), Buffer.concat([prefix, header, code]));
+  }
+  await installDesktopBundle("src-fixture.js", '{"thread-follower-start-turn":2,"thread-unarchived":1}');
   const seed = new AppServerThreadClient({ cli, home, cwd });
   await seed.initialize();
   const project = await seed.request("project/create", { idempotencyKey: "background-fixture", name: "Fixture project", roots: [{ path: cwd }, { path: shared }] });
@@ -90,7 +108,7 @@ test("real CLI and authenticated API create and run silently with project instru
   let output = "";
   const stop = async () => { if (child) { child.kill("SIGTERM"); await exited; child = null; } };
   t.after(stop);
-  async function start(readonly = false) {
+  async function start(readonly = false, socketPath = ipcPath) {
     const probe = net.createServer();
     probe.listen(0, "127.0.0.1");
     await once(probe, "listening");
@@ -98,9 +116,9 @@ test("real CLI and authenticated API create and run silently with project instru
     await new Promise((resolve) => probe.close(resolve));
     base = `http://127.0.0.1:${port}`;
     child = spawn(process.execPath, ["server.js", "--host", "127.0.0.1", "--port", String(port), "--codex-home", home,
-      "--ipc-socket", ipcPath, "--password", "fixture-code", ...(readonly ? ["--readonly"] : [])], {
+      "--ipc-socket", socketPath, "--password", "fixture-code", ...(readonly ? ["--readonly"] : [])], {
       cwd: fileURLToPath(new URL("../", import.meta.url)),
-      env: { ...process.env, CODEX_CLI: cli, PATH: `${bin}:${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"]
+      env: { ...process.env, CODEX_CLI: fixtureCli, PATH: `${bin}:${process.env.PATH}` }, stdio: ["ignore", "pipe", "pipe"]
     });
     exited = once(child, "exit");
     child.stdout.on("data", (chunk) => { output += chunk; });
@@ -119,12 +137,14 @@ test("real CLI and authenticated API create and run silently with project instru
     } catch (error) { assert.fail(`${error.message}; IPC methods: ${methods.join(",")}; ${output.slice(-1800)}`); }
     return { status: response.status, data: await response.json() };
   }
-  async function waitForReply(id) {
+  async function waitForReply(id, prompt) {
     for (let i = 0; i < 200; i++) {
       const response = await fetch(`${base}/api/threads/${id}/messages`, { headers: { Authorization: "Bearer fixture-code" } });
       const data = await response.json();
       assert.equal(response.status, 200, JSON.stringify(data));
-      if (data.messages?.some((message) => message.content === "Fixture reply") && !data.status?.thinking) return data;
+      const submitted = data.messages.findIndex((message) => message.role === "user" && message.content === prompt);
+      if (submitted >= 0 && !data.status?.thinking && data.messages.slice(submitted + 1)
+        .some((message) => message.role === "assistant" && message.content === "Fixture reply")) return data;
       await pause(20);
     }
     assert.fail(`Fixture reply did not complete: ${output.slice(-3000)}`);
@@ -138,7 +158,7 @@ test("real CLI and authenticated API create and run silently with project instru
   const creationMs = Date.now() - began;
   assert.ok(creationMs < 5000, "Creation should not wait for removed Desktop methods");
   t.diagnostic(`Isolated creation and first-turn submission: ${creationMs}ms`);
-  const messages = await waitForReply(first.data.threadId);
+  const messages = await waitForReply(first.data.threadId, "Fixture prompt");
   assert.equal(messages.thread.cwd, cwd);
   assert.equal(messages.messages.some((message) => message.title === "Desktop refresh delayed"), false);
   assert.ok(JSON.stringify(modelInputs[0]).includes("PROJECT_BACKGROUND_INSTRUCTION"));
@@ -175,5 +195,136 @@ test("real CLI and authenticated API create and run silently with project instru
   await stop();
   await start(true);
   assert.equal((await post({ newThread: true, message: "Read-only fixture", projectId: project.project.id })).status, 403);
+  assert.equal((await post({ threadId: first.data.threadId, message: "Read-only reply" })).status, 403);
   assert.equal(modelInputs.length, 2);
+  await stop();
+
+  const desktop = new AppServerThreadClient({ cli, home, cwd });
+  t.after(() => desktop.close());
+  desktop.ready = desktop.request("initialize", {
+    clientInfo: { name: "codex_desktop", version: "1.0.0" },
+    capabilities: { experimentalApi: true }
+  }).then(() => desktop.write({ method: "initialized" }));
+  const desktopThread = await desktop.createThread({ cwd, workspaceRoots: [cwd] });
+  await desktop.startFirstTurn(desktopThread.threadId, [{ type: "text", text: "Desktop fixture" }]);
+  await desktop.exited;
+
+  const stalePath = path.join(home, "stale.sock");
+  const abandoned = net.createServer();
+  abandoned.listen(stalePath);
+  await once(abandoned, "listening");
+  const movedPath = path.join(home, "moved.sock");
+  await fs.rename(stalePath, movedPath);
+  await new Promise((resolve) => abandoned.close(resolve));
+  assert.equal((await fs.stat(movedPath)).isSocket(), true);
+
+  const writer = new AppServerThreadClient({ cli, home, cwd });
+  t.after(() => writer.close());
+  await writer.resumeThread(desktopThread.threadId);
+  const desktopRead = await writer.request("thread/read", { threadId: desktopThread.threadId, includeTurns: false });
+  const desktopHeader = JSON.parse((await fs.readFile(desktopRead.thread.path, "utf8")).split("\n")[0]);
+  assert.equal(desktopHeader.payload.originator, "codex_desktop");
+  await start(false, movedPath);
+  const otherWriter = new AppServerThreadClient({ cli, home, cwd });
+  t.after(() => otherWriter.close());
+  await otherWriter.resumeThread(first.data.threadId);
+  // Keep the external owner alive across its active turn and the queued follow-up.
+  otherWriter.closeIfFinished = () => {};
+  await otherWriter.startTurn(first.data.threadId, [{ type: "text", text: "Hold the fixture turn" }]);
+  const cases = [
+    { threadId: desktopThread.threadId, message: "Reply to the Desktop writer" },
+    { threadId: first.data.threadId, message: "Reply after ownership moved", steer: true }
+  ];
+  const receipts = await Promise.all(cases.map((body) => post(body)));
+  for (const [index, receipt] of receipts.entries()) {
+    assert.equal(receipt.status, 200, JSON.stringify(receipt.data));
+    assert.equal(receipt.data.threadId, cases[index].threadId);
+    assert.equal(receipt.data.mode, "app-server-queue");
+    assert.ok(receipt.data.queuedSubmissionId);
+    assert.equal(receipt.data.turnId, null);
+  }
+  // The writer polls the persistent queue. Restart the submitter before the
+  // poll and verify execution and persisted history, not just an RPC receipt.
+  await stop();
+  releaseActiveTurn();
+  await writer.exited;
+  const deadline = Date.now() + 22000;
+  while ((modelInputs.length < 6 || otherWriter.active.size) && Date.now() < deadline) await pause(50);
+  assert.equal(modelInputs.length, 6);
+  await installDesktopBundle("app-server-host.js", 'const queue = "thread/queue/add";');
+  await start();
+  for (const { threadId, message } of cases) {
+    const data = await waitForReply(threadId, message);
+    assert.equal(data.messages.filter((item) => item.role === "user" && item.content === message).length, 1);
+    assert.ok(data.messages.filter((item) => item.content === "Fixture reply").length >= 2);
+  }
+
+  // The same Companion-origin conversation is now idle, still owned by
+  // another process, and the upgraded Desktop exposes no follower methods.
+  delete otherWriter.closeIfFinished;
+  const idle = await post({ threadId: first.data.threadId, message: "Continue the idle Companion conversation" });
+  assert.equal(idle.status, 200, JSON.stringify(idle.data));
+  assert.equal(idle.data.mode, "app-server-queue");
+  await otherWriter.exited;
+  const continued = await waitForReply(first.data.threadId, "Continue the idle Companion conversation");
+  assert.equal(continued.messages.filter((item) => item.content === "Continue the idle Companion conversation").length, 1);
+
+  const fallback = await post({ threadId: desktopThread.threadId, message: "IPC fallback fixture" });
+  assert.equal(fallback.status, 200, JSON.stringify(fallback.data));
+  assert.equal(fallback.data.threadId, desktopThread.threadId);
+  assert.equal(fallback.data.mode, "app-server");
+  await waitForReply(desktopThread.threadId, "IPC fallback fixture");
+  assert.equal(modelInputs.length, 8, "The new input is submitted exactly once");
+  assert.ok(JSON.stringify(modelInputs.at(-1)).includes("IPC fallback fixture"));
+  assert.ok(methods.every((method) => method === "initialize"), "Skip removed mutation methods on a connected modern Desktop");
+  assert.equal(await fs.stat(openMarker).catch(() => null), null);
+
+  // An independent subscriber owns an idle thread on the shared CLI. Verify
+  // the normal HTTP entry point starts it on that subscriber's server.
+  const daemon = spawn(cli, ["app-server", "--listen", "unix://"], {
+    cwd, env: { ...process.env, CODEX_HOME: home }, stdio: "ignore"
+  });
+  const stopped = once(daemon, "exit");
+  let owner;
+  t.after(async () => { owner?.terminate(); daemon.kill(); await stopped; });
+  const endpoint = path.join(home, "app-server-control", "app-server-control.sock");
+  let socket;
+  for (let i = 0; i < 100 && !socket; i++) {
+    socket = await fs.realpath(endpoint).catch(() => null);
+    if (!socket) await pause(20);
+  }
+  assert.ok(socket);
+  owner = new WebSocket("ws://localhost/rpc", { createConnection: () => net.createConnection(socket) });
+  await once(owner, "open");
+  let seq = 0;
+  async function ownerRequest(method, params) {
+    const id = ++seq;
+    const response = new Promise((resolve, reject) => {
+      const receive = (frame) => {
+        const message = JSON.parse(frame);
+        if (message.method || message.id !== id) return;
+        owner.off("message", receive);
+        if (message.error) reject(new Error(message.error.message));
+        else resolve(message.result);
+      };
+      owner.on("message", receive);
+    });
+    owner.send(JSON.stringify({ id, method, params }));
+    return response;
+  }
+  await ownerRequest("initialize", { clientInfo: { name: "companion_fixture", version: "test" }, capabilities: { experimentalApi: true } });
+  owner.send(JSON.stringify({ method: "initialized" }));
+  await ownerRequest("thread/resume", { threadId: first.data.threadId, excludeTurns: true });
+  const ownerTurns = [];
+  owner.on("message", (frame) => {
+    const { method, params } = JSON.parse(frame);
+    if (method === "turn/started" && params.threadId === first.data.threadId) ownerTurns.push(params.turn.id);
+  });
+  const sharedPrompt = "Continue through the shared App Server";
+  const reply = await post({ threadId: first.data.threadId, message: sharedPrompt });
+  assert.equal(reply.status, 200, JSON.stringify(reply.data));
+  assert.equal(reply.data.mode, "app-server-shared");
+  await waitForReply(first.data.threadId, sharedPrompt);
+  assert.deepEqual(ownerTurns, [reply.data.turnId]);
+  assert.equal(modelInputs.length, 9);
 });
