@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — 2026-12-27
+
+- Clear manual overrides when the selected model and reasoning effort match the conversation again, so a rejected queued message can be retried without reloading.
+
 ## Unreleased — 2026-11-28
 
 - Document the 10-second external queue check in Codex CLI `0.171.0-alpha.13.2`, its effect on idle replies and how it differs from Companion’s browser update timing.

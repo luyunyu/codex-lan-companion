@@ -2006,19 +2006,29 @@ async function loadModelControls(threadId) {
   }
 }
 
+function setModelSelection(model, effort) {
+  const current = state.modelContext === state.selectedId ? state.currentModelSettings : {};
+  const resolvedEffort = effort || state.modelCatalog.find((entry) => entry.model === model)?.defaultReasoningEffort;
+  // Queued sends reject even identical overrides. Reverting both fields restores inheritance.
+  if (!model || (model === current.model && current.effort && resolvedEffort === current.effort)) {
+    state.modelSelections.delete(state.selectedId);
+  } else {
+    state.modelSelections.set(state.selectedId, effort ? { model, effort } : { model });
+  }
+  renderComposerMode();
+}
+
 els.modelSelect.addEventListener("change", () => {
   const model = state.modelCatalog.find((entry) => entry.model === els.modelSelect.value);
-  state.modelSelections.set(state.selectedId, model ? { model: model.model, effort: model.defaultReasoningEffort } : {});
-  renderComposerMode();
+  setModelSelection(model?.model, model?.defaultReasoningEffort);
 });
 els.effortSelect.addEventListener("change", () => {
   const selected = state.modelSelections.get(state.selectedId) || {};
+  const effort = els.effortSelect.value;
+  if (!effort) return setModelSelection(selected.model);
   const model = selected.model || state.currentModelSettings.model
     || (state.selectedId === DRAFT_THREAD_ID ? state.modelCatalog.find((entry) => entry.isDefault)?.model : "");
-  if (!model) return;
-  const effort = els.effortSelect.value;
-  state.modelSelections.set(state.selectedId, effort ? { model, effort } : selected.model ? { model } : {});
-  renderComposerMode();
+  if (model) setModelSelection(model, effort);
 });
 document.querySelector("#modelRetry").addEventListener("click", () => {
   if (state.selectedId) void loadModelControls(state.selectedId);

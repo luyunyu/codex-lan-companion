@@ -161,6 +161,53 @@ test("known effort is shown directly while unknown effort keeps Use current", ()
   assert.match(els.effortSelect.innerHTML, /^<option value="">Use current<\/option>/);
 });
 
+function modelControls(settings) {
+  const controls = source.slice(source.indexOf("function renderModelControls("), source.indexOf('\ndocument.querySelector("#modelRetry").addEventListener'));
+  const state = {
+    selectedId: "thread", modelContext: "thread", currentModelSettings: settings, modelSelections: new Map(),
+    modelCatalog: ["test-model", "other-model"].map((model) => ({ ...models[0], model, defaultReasoningEffort: "low" }))
+  };
+  const select = () => ({ addEventListener(event, listener) { this[event] = listener; } });
+  const els = { modelSelect: select(), effortSelect: select() };
+  vm.runInNewContext(`${controls}\nfunction renderComposerMode() { renderModelControls(false); }\nrenderComposerMode();`, {
+    state, els, DRAFT_THREAD_ID: "draft", escapeHtml: String, t: String, document: { querySelector: () => ({}) }
+  });
+  return { state, els, choose(control, value) { control.value = value; control.change(); } };
+}
+
+test("restoring the conversation effort clears both overrides for a queued retry", () => {
+  const { state, els, choose } = modelControls({ model: "test-model", effort: "high" });
+  state.modelSelections.set("other", { model: "other-model" });
+  choose(els.effortSelect, "low");
+  assert.deepEqual({ ...state.modelSelections.get("thread") }, { model: "test-model", effort: "low" });
+  choose(els.effortSelect, "high");
+  assert.equal(state.modelSelections.has("thread"), false);
+  assert.equal(els.modelSelect.value, "");
+  assert.equal(els.effortSelect.value, "");
+  assert.match(els.effortSelect.innerHTML, /^<option value="">high<\/option>/);
+  assert.equal(state.modelSelections.has("other"), true);
+});
+
+test("model default restores inheritance only when both model and known effort match", () => {
+  const { state, els, choose } = modelControls({ model: "test-model", effort: "low" });
+  choose(els.effortSelect, "high");
+  choose(els.effortSelect, "");
+  assert.equal(state.modelSelections.has("thread"), false);
+  choose(els.modelSelect, "other-model");
+  assert.equal(state.modelSelections.get("thread").model, "other-model");
+  choose(els.modelSelect, "test-model");
+  assert.equal(state.modelSelections.has("thread"), false);
+  state.currentModelSettings = { model: "test-model", effort: "high" };
+  choose(els.effortSelect, "low");
+  choose(els.effortSelect, "");
+  assert.deepEqual({ ...state.modelSelections.get("thread") }, { model: "test-model" });
+  state.currentModelSettings = { model: "test-model" };
+  choose(els.effortSelect, "low");
+  assert.equal(state.modelSelections.get("thread").effort, "low");
+  choose(els.modelSelect, "");
+  assert.equal(state.modelSelections.has("thread"), false);
+});
+
 test("A to B to A navigation discards the original A request", async () => {
   const functions = source.slice(source.indexOf("function renderModelControls("), source.indexOf('\nels.modelSelect.addEventListener("change"'));
   const state = { selectedId: "a", codexHomeVersion: 1, modelSelections: new Map(), modelCatalog: [] };
