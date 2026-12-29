@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — 2026-12-29
+
+- Add the optional macOS shared Desktop launcher, native new-thread notifications, turn-specific interruption and confirmed replies to shared approvals and blocking questions. Limit approval buttons to supported decisions.
+- Filter account-visible threads and attached conversations consistently, read live model settings and installed plugin availability, and preserve mixed-format messages and turn durations.
+- Open searchable skills with `$` and run `/compact` from the slash menu. Keep image drafts separate across conversations and handle missing file types and in-progress decoding.
+
+- Deliver async question replies and additional messages to the running turn through the shared App Server when Desktop IPC is unavailable. Ask before falling back to the persistent queue and keep drafts on cancellation.
+
 ## Unreleased — 2026-12-27
 
 - Clear manual overrides when the selected model and reasoning effort match the conversation again, so a rejected queued message can be retried without reloading.

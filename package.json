@@ -24,6 +24,7 @@
   "scripts": {
     "check": "node --check server.js && node --check public/app.js",
     "start": "node server.js",
+    "desktop:shared": "node scripts/start-shared-desktop.js",
     "start:readonly": "node server.js --readonly",
     "service:install": "node scripts/install-service.js",
     "service:uninstall": "node scripts/uninstall-service.js"

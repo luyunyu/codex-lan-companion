@@ -111,19 +111,19 @@ export function installUserInputDialog({ dialog, t, escapeHtml, submit, onSubmit
     dialog.querySelectorAll("button, input, textarea").forEach((element) => { element.disabled = true; });
     dialog.querySelector(".user-input-submit").textContent = t("inputSending");
     try {
-      await submit({ requestId: String(message.requestId), answers });
+      const result = await submit({ requestId: String(message.requestId), ...(message.turnId ? { turnId: message.turnId } : {}), answers });
       if (token !== revision) return;
       submitted.add(id);
       drafts.delete(id);
       close();
-      onSubmitted();
+      onSubmitted(result);
     } catch (error) {
       if (token !== revision) return;
       onUnauthorized(error);
       if (token !== revision) return;
       dialog.querySelectorAll("button, input, textarea").forEach((element) => { element.disabled = false; });
       dialog.querySelector(".user-input-submit").textContent = t("inputSubmit");
-      dialog.querySelector(".user-input-error").textContent = t("inputFailed", { message: error.message });
+      dialog.querySelector(".user-input-error").textContent = error.cancelled ? error.message : t("inputFailed", { message: error.message });
     } finally {
       if (token === revision) { busy = false; updateSubmit(); }
     }
@@ -132,7 +132,7 @@ export function installUserInputDialog({ dialog, t, escapeHtml, submit, onSubmit
     sync(nextContext, messages, enabled, nextStorageContext = nextContext) {
       if (context !== nextContext) { revision += 1; busy = false; close(); context = nextContext; }
       storageContext = nextStorageContext;
-      pending = enabled ? messages.filter((message) => message.inputRequest && message.canRespond && message.requiresDesktopAction && !submitted.has(key(message)) && !closed.has(closedKey(message))) : [];
+      pending = enabled ? messages.filter((message) => message.inputRequest && !message.desktopOnly && message.canRespond && message.requiresDesktopAction && !submitted.has(key(message)) && !closed.has(closedKey(message))) : [];
       if (active && !pending.some((message) => key(message) === key(active))) {
         revision += 1; busy = false; close();
       }

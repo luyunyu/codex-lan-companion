@@ -130,7 +130,11 @@ test("background turns stay connected, route approvals and interrupt, then close
     assert.equal(client.pendingApprovals(threadId).length, 1);
     assert.throws(() => client.respondToApproval("other", "0", "accept"), /no longer pending/);
     assert.equal(mock.requests.some((request) => request.id === 0), false);
-    client.respondToApproval(threadId, "0", "decline");
+    const receipt = client.respondToApproval(threadId, "0", "decline");
+    assert.equal(client.pendingApprovals(threadId).length, 1);
+    assert.throws(() => client.respondToApproval(threadId, "0", "decline"), { status: 409 });
+    mock.emit({ method: "serverRequest/resolved", params: { threadId, requestId: 0 } });
+    await receipt;
     assert.deepEqual(mock.requests.find((request) => request.id === 0).result, { decision: "decline" });
     assert.equal(client.pendingApprovals(threadId).length, 0);
     mock.emit({ method: "turn/completed", params: { threadId, turn: { id: "test-turn", status: "completed" } } });
@@ -265,7 +269,9 @@ test("native user-input requests stay pending, accept custom answers and resolve
     assert.throws(() => client.respondToApproval(threadId, "0", "accept"), /user-input/);
     assert.throws(() => client.respondToUserInput("other", "0", { answers: {} }), { status: 409 });
     assert.throws(() => client.respondToUserInput(threadId, "0", { answers: {} }), { status: 400 });
-    client.respondToUserInput(threadId, "0", { answers: { scope: { answers: ["Small, with extra detail"] } } });
+    const receipt = client.respondToUserInput(threadId, "0", { answers: { scope: { answers: ["Small, with extra detail"] } } });
+    mock.emit({ method: "serverRequest/resolved", params: { threadId, requestId: 0 } });
+    await receipt;
     assert.equal(client.pendingApprovals(threadId).length, 0);
     assert.equal(mock.requests.at(-1).id, 0);
     assert.equal(mock.requests.at(-1).result.answers.scope.answers[0], "Small, with extra detail");
@@ -298,4 +304,59 @@ test("queue receipts must confirm the exact client message and queue entry", asy
   } finally {
     await client.close();
   }
+});
+
+test("native approvals honor the actual choices and require confirmation", async () => {
+  const mock = fixture();
+  const client = new AppServerThreadClient({ ...options, ...mock, timeoutMs: 50 });
+  try {
+    mock.emit({ id: 10, method: "item/commandExecution/requestApproval",
+      params: { threadId, availableDecisions: ["accept", { acceptWithExecpolicyAmendment: {} }, "cancel"] } });
+    assert.throws(() => client.respondToApproval(threadId, "10", "acceptForSession"), { status: 409 });
+    assert.throws(() => client.respondToApproval(threadId, "10", "decline"), { status: 409 });
+    const result = client.respondToApproval(threadId, "10", "cancel");
+    assert.deepEqual(mock.requests.at(-1).result, { decision: "cancel" });
+    mock.emit({ method: "serverRequest/resolved", params: { threadId: "other", requestId: 10 } });
+    await assert.rejects(result, { status: 502 });
+    assert.equal(client.pendingApprovals(threadId).length, 1);
+    mock.emit({ method: "serverRequest/resolved", params: { threadId, requestId: 10 } });
+    assert.equal(client.pendingApprovals(threadId).length, 0);
+  } finally { await client.close(); }
+});
+
+test("local compaction does not send chat and holds the connection until completion", async () => {
+  const mock = fixture();
+  const client = new AppServerThreadClient({ ...options, ...mock });
+  try {
+    await client.compact(threadId);
+    assert.equal(mock.requests.at(-1).method, "thread/compact/start");
+    assert.equal(client.active.has(threadId), true);
+    await assert.rejects(client.compact(threadId), { status: 409 });
+    mock.emit({ method: "turn/started", params: { threadId, turn: { id: "compact" } } });
+    mock.emit({ method: "turn/completed", params: { threadId, turn: { id: "compact" } } });
+    await client.exited;
+    assert.equal(mock.requests.some((item) => item.method === "turn/start"), false);
+  } finally { await client.close(); }
+});
+
+test("file and permission decisions remain bound to their own native requests", async () => {
+  const mock = fixture();
+  const client = new AppServerThreadClient({ ...options, ...mock });
+  try {
+    const grants = { fileSystem: { read: ["/fixture"], write: null } };
+    const cases = [
+      ["fileChange", "decline", { decision: "decline" }],
+      ["permissions", "decline", { permissions: {}, scope: "turn" }],
+      ["permissions", "accept", { permissions: grants, scope: "turn" }],
+      ["permissions", "acceptForSession", { permissions: grants, scope: "session" }]
+    ];
+    for (const [id, [kind, decision, expected]] of cases.entries()) {
+      const params = { threadId, turnId: "fixture", ...(kind === "permissions" && { permissions: grants }) };
+      mock.emit({ id, method: `item/${kind}/requestApproval`, params });
+      const receipt = client.respondToApproval(threadId, String(id), decision);
+      assert.deepEqual(mock.requests.at(-1), { id, result: expected });
+      mock.emit({ method: "serverRequest/resolved", params: { threadId, requestId: id } });
+      await receipt;
+    }
+  } finally { await client.close(); }
 });

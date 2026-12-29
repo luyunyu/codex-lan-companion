@@ -109,8 +109,8 @@ test("unsupported Desktop creation falls back with the selected project and acco
     startNewCodexThreadViaAppServer: async (...args) => { fallbacks.push(args); return { threadId: "new" }; }
   });
   const project = { id: "p", rootPaths: ["/repo"], codexHome: "/home" };
-  assert.equal((await start("Hello", project)).threadId, "new");
-  assert.deepEqual(JSON.parse(JSON.stringify(fallbacks[0])), ["Hello", project, "/home", {}]);
+  assert.equal((await start("Hello", project, {}, 7)).threadId, "new");
+  assert.deepEqual(JSON.parse(JSON.stringify(fallbacks[0])), ["Hello", project, "/home", {}, 7]);
   assert.equal((await start("Hello")).threadId, "new");
   assert.equal(fallbacks.length, 2);
   message = "start-conversation timed out";

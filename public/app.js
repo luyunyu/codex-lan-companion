@@ -49,6 +49,7 @@ const state = {
   modelSelections: new Map(),
   composerBusy: false,
   imageAttachments: [],
+  imageLoading: null,
   pendingMessages: [],
   approvalSubmissions: {},
   lastMessagesData: null,
@@ -56,6 +57,7 @@ const state = {
   plugins: [],
   pluginsLoaded: false,
   pluginsLoading: false,
+  pluginsError: "",
   pluginMenuOpen: false,
   pluginQuery: "",
   pluginTriggerStart: -1,
@@ -83,7 +85,6 @@ const THREAD_SYNC_BACKOFF_MAX_MS = 60000;
 const MESSAGE_SYNC_BACKOFF_MAX_MS = 30000;
 const ACCOUNT_SYNC_BACKOFF_MAX_MS = 120000;
 const IMAGE_INPUT_ACCEPT = "image/*";
-const IMAGE_FILE_INPUT_ACCEPT = "*/*";
 const CLOSED_USER_INPUT_STORAGE_KEY = "codexLanClosedUserInput";
 
 const els = {
@@ -113,6 +114,11 @@ const els = {
   composerInput: document.querySelector("#composerInput"),
   pluginMentionMenu: document.querySelector("#pluginMentionMenu"),
   skillMentionMenu: document.querySelector("#skillMentionMenu"),
+  skillFilter: document.querySelector("#skillFilter"),
+  skillOptions: document.querySelector("#skillOptions"),
+  commandMenu: document.querySelector("#commandMenu"),
+  compactCommand: document.querySelector("#compactCommand"),
+  compactHint: document.querySelector("#compactHint"),
   imageInput: document.querySelector("#imageInput"),
   imageFileInput: document.querySelector("#imageFileInput"),
   imagePickerMenu: document.querySelector("#imagePickerMenu"),
@@ -211,7 +217,10 @@ const I18N = {
     runningInputHint: "可补充消息；输入为空时按钮用于停止任务",
     approvalYes: "是",
     approvalNo: "否",
-    approvalAlways: "一直是",
+    approvalAlways: "本会话中允许",
+    approvalCancel: "取消任务",
+    approvalDesktop: "请在 Codex 桌面端处理此请求。",
+    approvalMore: "更多审批选项请在 Codex 桌面端查看。",
     approvalSending: "正在提交审批...",
     approvalDone: "审批已提交",
     approvalFailed: "审批提交失败：{message}",
@@ -232,7 +241,9 @@ const I18N = {
     pickFile: "文件浏览",
     removeImage: "移除图片",
     imageTooLarge: "图片过大，单张不能超过 {size} MB。",
-    imageUnsupported: "不支持此图片格式，请换 JPEG、PNG、WebP、GIF、HEIC 或 BMP。",
+    imageUnsupported: "无法读取图片。请从相册或文件中选择浏览器支持的图片，例如 JPEG 或 PNG。",
+    imageDraft: "请先用文字创建对话，再添加图片。",
+    imageLoading: "正在处理图片…",
     imageDimensionsInvalid: "图片尺寸不支持，宽高需在 {min}-{max}px 之间。",
     tooManyImages: "最多只能添加 {count} 张图片。",
     modelLabel: "模型",
@@ -260,6 +271,9 @@ const I18N = {
     threadRunning: "运行中",
     processing: "正在处理",
     sent: "已发送",
+    sending: "发送中…",
+    confirmQueue: "无法直接补充到当前任务。要排队等下一轮执行吗？也可以在桌面端对排队消息点击“引导”。取消将保留输入。",
+    queueCancelled: "未排队，已保留输入。",
     reasoningLabel: "思考过程",
     progressLabel: "执行进展",
     answerLabel: "回答",
@@ -291,6 +305,7 @@ const I18N = {
     busyCannotSend: "Codex 正在处理。请先停止当前任务，再发送这条消息。",
     pluginPickerTitle: "引用插件",
     pluginPickerLoading: "正在加载插件...",
+    pluginPickerFailed: "插件列表加载失败：{message}",
     pluginPickerEmpty: "没有找到匹配插件",
     filePickerTitle: "引用文件",
     filePickerLabel: "文件",
@@ -306,6 +321,13 @@ const I18N = {
     apiInvalidResponse: "服务返回了非 JSON 响应（HTTP {status}），请确认服务版本并重启。",
     fileTruncated: "此目录仅显示前 2000 个条目",
     skillPickerTitle: "引用技能",
+    skillSearch: "搜索技能名称、来源或描述",
+    compactHint: "压缩当前对话的上下文",
+    compactUnavailable: "请在已有对话的任务结束后单独使用 /compact，不要附带图片。",
+    compactSending: "正在请求压缩上下文…",
+    compactStarted: "已提交压缩请求，上下文占用将在收到用量报告后更新。",
+    compactDesktopOnly: "当前会话由独立的桌面进程占用。请在桌面端执行 /compact，或在 Mac 上以共享模式重启桌面端后重试。",
+    compactFailed: "压缩请求失败：{message}",
     skillProjectSource: "项目",
     skillPickerLoading: "正在加载技能...",
     skillPickerFailed: "技能列表加载失败：{message}",
@@ -380,7 +402,10 @@ const I18N = {
     runningInputHint: "Add a message; the button stops the task when the input is empty",
     approvalYes: "Yes",
     approvalNo: "No",
-    approvalAlways: "Always",
+    approvalAlways: "Allow for session",
+    approvalCancel: "Cancel task",
+    approvalDesktop: "Handle this request in Codex Desktop.",
+    approvalMore: "See Codex Desktop for more approval options.",
     approvalSending: "Submitting approval...",
     approvalDone: "Approval submitted",
     approvalFailed: "Approval failed: {message}",
@@ -401,7 +426,9 @@ const I18N = {
     pickFile: "Files",
     removeImage: "Remove image",
     imageTooLarge: "Image is too large. Each image must be under {size} MB.",
-    imageUnsupported: "Unsupported image format. Use JPEG, PNG, WebP, GIF, HEIC, or BMP.",
+    imageUnsupported: "Cannot read this image. Choose a browser-supported image such as JPEG or PNG from Photos or Files.",
+    imageDraft: "Start the conversation with text before adding images.",
+    imageLoading: "Processing images…",
     imageDimensionsInvalid: "Unsupported image dimensions. Width and height must be {min}-{max}px.",
     tooManyImages: "You can attach up to {count} images.",
     modelLabel: "Model",
@@ -429,6 +456,9 @@ const I18N = {
     threadRunning: "Running",
     processing: "Processing",
     sent: "Sent",
+    sending: "Sending…",
+    confirmQueue: "The running turn is unreachable. Queue this for the next turn? You can also select Steer on the queued message in Desktop. Cancel to keep your draft.",
+    queueCancelled: "Kept your draft without queuing it.",
     reasoningLabel: "Reasoning summary",
     progressLabel: "Progress",
     answerLabel: "Answer",
@@ -460,6 +490,7 @@ const I18N = {
     busyCannotSend: "Codex is still processing. Stop the current task before sending this message.",
     pluginPickerTitle: "Mention plugin",
     pluginPickerLoading: "Loading plugins...",
+    pluginPickerFailed: "Could not load plugins: {message}",
     pluginPickerEmpty: "No matching plugins",
     filePickerTitle: "Reference file",
     filePickerLabel: "Files",
@@ -475,6 +506,13 @@ const I18N = {
     apiInvalidResponse: "The server returned a non-JSON response (HTTP {status}). Check the server version and restart it.",
     fileTruncated: "Only the first 2000 entries are shown",
     skillPickerTitle: "Mention skill",
+    skillSearch: "Search skills by name, source or description",
+    compactHint: "Compact this conversation’s context",
+    compactUnavailable: "Use /compact on its own in an existing, idle conversation without images.",
+    compactSending: "Requesting context compaction…",
+    compactStarted: "Compaction requested. Context usage will update with the next usage report.",
+    compactDesktopOnly: "Desktop owns this conversation on a separate server. Run /compact there or restart Desktop in shared mode on your Mac.",
+    compactFailed: "Compaction request failed: {message}",
     skillProjectSource: "Project",
     skillPickerLoading: "Loading skills...",
     skillPickerFailed: "Could not load skills: {message}",
@@ -531,8 +569,16 @@ const filePicker = installFilePicker({
 
 const userInputDialog = installUserInputDialog({
   dialog: document.querySelector("#userInputDialog"), t, escapeHtml,
-  submit: (body) => postJson("/api/user-input", { ...body, threadId: state.selectedId }),
-  onSubmitted: () => { state.messagesSignature = ""; refreshSoon(100); },
+  submit: (body) => postThreadInput("/api/user-input", { ...body, threadId: state.selectedId }),
+  onSubmitted: (result) => {
+    if (result?.queuedSubmissionId) {
+      const status = t("queuedForOwner");
+      els.sendStatus.textContent = status;
+      setTimeout(() => { if (els.sendStatus.textContent === status) els.sendStatus.textContent = ""; }, 6000);
+    }
+    state.messagesSignature = "";
+    refreshSoon(100);
+  },
   onUnauthorized: handleUnauthorized,
   loadClosed: () => safeStorageGet(localStorage, CLOSED_USER_INPUT_STORAGE_KEY),
   saveClosed: (value) => safeStorageSet(localStorage, CLOSED_USER_INPUT_STORAGE_KEY, value),
@@ -550,8 +596,11 @@ function selectComposerThread(threadId, { moveDraft = false } = {}) {
   syncUserInputDialog({ messages: [] });
   const input = els.composerInput;
   if (previousId) {
-    if (input.value) state.composerDrafts.set(previousId, input.snapshot ? input.snapshot() : input.value);
-    else state.composerDrafts.delete(previousId);
+    if (input.value || state.imageAttachments?.length) {
+      const snapshot = input.snapshot?.() || { text: input.value };
+      if (state.imageAttachments?.length) snapshot.images = state.imageAttachments;
+      state.composerDrafts.set(previousId, snapshot);
+    } else state.composerDrafts.delete(previousId);
   }
   if (moveDraft && previousId) {
     if (state.composerDrafts.has(previousId)) state.composerDrafts.set(threadId, state.composerDrafts.get(previousId));
@@ -559,8 +608,12 @@ function selectComposerThread(threadId, { moveDraft = false } = {}) {
   }
   state.selectedId = threadId;
   const draft = state.composerDrafts.get(threadId);
-  if (draft && typeof draft === "object") input.restore(draft);
-  else input.value = draft || "";
+  if (draft && input.restore) input.restore(draft);
+  else input.value = draft?.text || "";
+  state.imageLoading = null;
+  state.imageAttachments = draft?.images || [];
+  if (els.attachmentTray) renderImageAttachments();
+  if (els.commandMenu) els.commandMenu.hidden = true;
   closePluginMentionMenu();
   closeSkillMentionMenu();
   autoResizeComposerInput();
@@ -609,6 +662,10 @@ function applyStaticText() {
   els.filePickerPanel.setAttribute("aria-label", t("filePickerTitle"));
   els.skillPickerButton.setAttribute("title", t("skillPickerTitle"));
   els.skillPickerButton.setAttribute("aria-label", t("skillPickerTitle"));
+  els.skillFilter.placeholder = t("skillSearch");
+  els.skillFilter.setAttribute("aria-label", t("skillSearch"));
+  els.skillOptions.setAttribute("aria-label", t("skillPickerTitle"));
+  els.compactHint.textContent = t("compactHint");
   els.attachButton.setAttribute("title", t("addImage"));
   els.attachButton.setAttribute("aria-label", t("addImage"));
   els.pickPhotoButton.textContent = t("pickPhoto");
@@ -748,13 +805,16 @@ function formatDuration(ms) {
 }
 
 function renderApprovalActions(message) {
-  if (isSubagentView()) return "";
-  if (message.role === "interaction" && message.inputRequest && message.canRespond && message.requiresDesktopAction && message.requestId) {
+  if (message.role !== "interaction" || isSubagentView()) return "";
+  const desktopHint = `<div class="approval-hint">${escapeHtml(t("approvalDesktop"))}</div>`;
+  if (message.desktopOnly || (message.inputRequest && !message.canRespond)) return desktopHint;
+  if (!state.config?.allowWrite || message.requestId == null) return "";
+  if (message.inputRequest && message.canRespond && message.requiresDesktopAction) {
     if (userInputDialog.isClosed(message)) return "";
-    return state.config?.allowWrite ? `<button type="button" class="user-input-open" data-request-id="${escapeHtml(String(message.requestId))}">${escapeHtml(t("inputOpen"))}</button>` : "";
+    return `<button type="button" class="user-input-open" data-request-id="${escapeHtml(String(message.requestId))}">${escapeHtml(t("inputOpen"))}</button>`;
   }
-  if (message.role !== "interaction" || !message.canApprove || !message.requestId) return "";
-  const submission = state.approvalSubmissions[approvalSubmissionKey(state.selectedId, message.requestId)];
+  if (!message.canApprove) return "";
+  const submission = state.approvalSubmissions[approvalSubmissionKey(state.selectedId, message.requestId, message.turnId)];
   if (submission?.status === "submitted") {
     return `<div class="approval-result">${escapeHtml(t("approvalDone"))}</div>`;
   }
@@ -763,13 +823,17 @@ function renderApprovalActions(message) {
   }
   const requestId = escapeHtml(String(message.requestId));
   const approvalKind = escapeHtml(String(message.approvalKind || "command"));
+  const available = Array.isArray(message.availableDecisions) ? message.availableDecisions : ["accept", "decline", "acceptForSession"];
   const buttons = [
     ["accept", "approvalYes", "primary"],
     ["decline", "approvalNo", "secondary"],
-    ["acceptForSession", "approvalAlways", "primary"]
-  ];
+    ["acceptForSession", "approvalAlways", "primary"],
+    ["cancel", "approvalCancel", "secondary"]
+  ].filter(([decision]) => available.includes(decision));
+  if (!buttons.length) return desktopHint;
+  const more = message.hasAdditionalDecisions || available.length > buttons.length;
   return `
-    <div class="approval-actions" data-request-id="${requestId}" data-approval-kind="${approvalKind}">
+    <div class="approval-actions" data-request-id="${requestId}" data-turn-id="${escapeHtml(message.turnId || "")}" data-approval-kind="${approvalKind}">
       ${buttons
         .map(
           ([decision, labelKey, tone]) =>
@@ -777,11 +841,12 @@ function renderApprovalActions(message) {
         )
         .join("")}
     </div>
+    ${more ? `<div class="approval-hint">${escapeHtml(t("approvalMore"))}</div>` : ""}
   `;
 }
 
-function approvalSubmissionKey(threadId, requestId) {
-  return `${threadId || ""}:${requestId || ""}`;
+function approvalSubmissionKey(threadId, requestId, turnId) {
+  return JSON.stringify([threadId, String(requestId), turnId || ""]);
 }
 
 function isImportantNotice(message) {
@@ -905,7 +970,7 @@ function renderMessageImages(message) {
 
 
 function mimeTypeForFile(file) {
-  if (file.type) return file.type;
+  if (file.type && file.type !== "application/octet-stream") return file.type;
   const name = String(file.name || "").toLowerCase();
   if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
   if (name.endsWith(".png")) return "image/png";
@@ -920,7 +985,9 @@ function mimeTypeForFile(file) {
 
 function configureImageInput() {
   if (els.imageInput) els.imageInput.accept = IMAGE_INPUT_ACCEPT;
-  if (els.imageFileInput) els.imageFileInput.accept = IMAGE_FILE_INPUT_ACCEPT;
+  // Leave Files unrestricted so mobile browsers open their document picker.
+  // Validate selected files and decode them as images before sending.
+  els.imageFileInput.removeAttribute("accept");
 }
 
 function closeImagePickerMenu() {
@@ -969,7 +1036,7 @@ function blobToDataUrl(blob) {
 
 async function fileToImageAttachment(file) {
   const mimeType = mimeTypeForFile(file);
-  if (!mimeType.startsWith("image/")) return null;
+  if (!mimeType.startsWith("image/")) throw new Error(t("imageUnsupported"));
 
   const image = await loadImageFromFile(file);
   const naturalWidth = image.naturalWidth || 0;
@@ -986,6 +1053,9 @@ async function fileToImageAttachment(file) {
   const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(image.naturalWidth || 1, image.naturalHeight || 1));
   const width = Math.max(1, Math.round((image.naturalWidth || 1) * scale));
   const height = Math.max(1, Math.round((image.naturalHeight || 1) * scale));
+  if (Math.min(width, height) < MIN_IMAGE_EDGE) {
+    throw new Error(t("imageDimensionsInvalid", { min: MIN_IMAGE_EDGE, max: MAX_IMAGE_EDGE }));
+  }
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -996,7 +1066,8 @@ async function fileToImageAttachment(file) {
   context.drawImage(image, 0, 0, width, height);
 
   const blob = await canvasToBlob(canvas, "image/jpeg", IMAGE_JPEG_QUALITY);
-  if (blob.size < 512 || blob.size > MAX_IMAGE_BYTES) {
+  if (blob.size < 512) throw new Error(t("imageUnsupported"));
+  if (blob.size > MAX_IMAGE_BYTES) {
     throw new Error(t("imageTooLarge", { size: Math.round(MAX_IMAGE_BYTES / 1024 / 1024) }));
   }
   const dataUrl = await blobToDataUrl(blob);
@@ -1028,22 +1099,34 @@ function renderImageAttachments() {
 }
 
 async function addImageFiles(files) {
-  if (els.composerInput.disabled || isSubagentView()) return;
+  if (els.composerInput.disabled || isSubagentView() || state.imageLoading || state.selectedId === DRAFT_THREAD_ID) return;
   const incoming = Array.from(files || []);
   if (!incoming.length) return;
   if (state.imageAttachments.length + incoming.length > MAX_IMAGE_ATTACHMENTS) {
     els.sendStatus.textContent = t("tooManyImages", { count: MAX_IMAGE_ATTACHMENTS });
     return;
   }
+  // A decode can finish after a conversation or account switch. Never attach it to the new draft.
+  const request = {};
+  state.imageLoading = request;
+  els.sendStatus.textContent = t("imageLoading");
+  renderComposerMode();
   try {
-    const attachments = (await Promise.all(incoming.map((file) => fileToImageAttachment(file)))).filter(Boolean);
-    if (els.composerInput.disabled) return;
+    const attachments = [];
+    for (const file of incoming) {
+      attachments.push(await fileToImageAttachment(file));
+      if (state.imageLoading !== request || els.composerInput.disabled) return;
+    }
     state.imageAttachments.push(...attachments);
     els.sendStatus.textContent = "";
     renderImageAttachments();
-    renderComposerMode();
   } catch (error) {
-    els.sendStatus.textContent = error.message;
+    if (state.imageLoading === request) els.sendStatus.textContent = error.message;
+  } finally {
+    if (state.imageLoading === request) {
+      state.imageLoading = null;
+      renderComposerMode();
+    }
   }
 }
 
@@ -1188,7 +1271,7 @@ function roleBadge(message) {
 }
 
 function messageMetaTop(message, previousUserMessage) {
-  if (message.role === "user") return t(message.queuedSubmissionId ? "queuedForOwner" : "sent");
+  if (message.role === "user") return t(message.queuedSubmissionId ? "queuedForOwner" : message.sending ? "sending" : "sent");
   if (message.role === "assistant") {
     const exactDuration = Number.isFinite(message.durationMs) && message.durationMs >= 0;
     const inferredDuration = exactDuration ? message.durationMs
@@ -1317,6 +1400,7 @@ function addPendingUserMessage(threadId, content, images = []) {
     threadId,
     role: "user",
     kind: "pending",
+    sending: true,
     minOffset: state.lastMessagesData?.thread?.id === threadId ? state.lastMessagesData.size || 0 : 0,
     timestamp: new Date().toISOString(),
     content,
@@ -1561,22 +1645,28 @@ function noteSyncFailure(kind, baseMs, maxMs) {
 
 async function loadPlugins() {
   if (state.pluginsLoaded || state.pluginsLoading) return;
+  const version = state.codexHomeVersion;
   state.pluginsLoading = true;
+  state.pluginsError = "";
   renderPluginMentionMenu();
   try {
     const data = await fetchJson("/api/plugins");
-    applyHomeContext(data);
+    if (version !== state.codexHomeVersion || applyHomeContext(data)) return;
     state.plugins = Array.isArray(data.plugins) ? data.plugins : [];
     state.pluginsLoaded = true;
   } catch (error) {
+    if (version !== state.codexHomeVersion) return;
     if (error.status === 401) {
       lockApp(t("accessCodeWrong"));
       return;
     }
     state.plugins = [];
+    state.pluginsError = error.message;
   } finally {
-    state.pluginsLoading = false;
-    renderPluginMentionMenu();
+    if (version === state.codexHomeVersion) {
+      state.pluginsLoading = false;
+      renderPluginMentionMenu();
+    }
   }
 }
 
@@ -1642,10 +1732,23 @@ async function postJson(url, body) {
     const error = new Error(data.error || response.statusText);
     error.status = response.status;
     error.threadId = data.threadId;
+    error.desktopOnly = response.status === 409 && data.desktopOnly === true;
+    error.canQueue = response.status === 409 && data.canQueue === true;
     handleUnauthorized(error);
     throw error;
   }
   return data;
+}
+
+async function postThreadInput(url, body) {
+  const homeVersion = state.codexHomeVersion;
+  try {
+    return await postJson(url, body);
+  } catch (error) {
+    if (!error.canQueue || homeVersion !== state.codexHomeVersion || body.threadId !== state.selectedId) throw error;
+    if (!window.confirm(t("confirmQueue"))) throw Object.assign(new Error(t("queueCancelled")), { cancelled: true });
+    return postJson(url, { ...body, allowQueue: true });
+  }
 }
 
 function recoverCreatedDraft(error) {
@@ -1679,13 +1782,13 @@ function skillMentionMatch() {
   const input = els.composerInput;
   const cursor = input.selectionStart ?? 0;
   const before = input.value.slice(0, cursor);
-  const slash = Math.max(before.lastIndexOf("/"), before.lastIndexOf("$"));
-  if (slash < 0 || input.getMentions?.().some((mention) => mention.start <= slash && slash < mention.end)) return null;
-  const prefix = before.slice(Math.max(0, slash - 1), slash);
+  const start = before.lastIndexOf("$");
+  if (start < 0 || input.getMentions?.().some((mention) => mention.start <= start && start < mention.end)) return null;
+  const prefix = before.slice(Math.max(0, start - 1), start);
   if (prefix && !/\s/.test(prefix)) return null;
-  const query = before.slice(slash + 1);
+  const query = before.slice(start + 1);
   if (/[\n\r()[\]{}<>/@]/.test(query) || query.length > 48) return null;
-  return { start: slash, end: cursor, query };
+  return { start, end: cursor, query };
 }
 
 function filteredPlugins() {
@@ -1715,24 +1818,24 @@ function filteredPlugins() {
 function filteredSkills() {
   const query = state.skillQuery.trim().toLowerCase();
   const skills = state.skills || [];
-  if (!query) return skills.slice(0, 12);
+  if (!query) return skills;
   return skills
     .map((skill) => {
       const displayName = String(skill.displayName || skill.name || "").toLowerCase();
+      const name = String(skill.name || "").toLowerCase();
       const source = String(skill.source || "").toLowerCase();
       const description = String(skill.description || "").toLowerCase();
       let score = 0;
-      if (displayName === query) score = 100;
-      else if (displayName.startsWith(query)) score = 80;
-      else if (displayName.includes(query)) score = 60;
+      if (displayName === query || name === query) score = 100;
+      else if (displayName.startsWith(query) || name.startsWith(query)) score = 80;
+      else if (displayName.includes(query) || name.includes(query)) score = 60;
       else if (source.includes(query)) score = 30;
       else if (description.includes(query)) score = 10;
       return { skill, score };
     })
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || (a.skill.displayName || a.skill.name).localeCompare(b.skill.displayName || b.skill.name, undefined, { sensitivity: "base" }))
-    .map((item) => item.skill)
-    .slice(0, 12);
+    .map((item) => item.skill);
 }
 
 function closePluginMentionMenu() {
@@ -1757,7 +1860,8 @@ function closeSkillMentionMenu() {
   els.skillPickerButton?.classList.remove("active");
   if (els.skillMentionMenu) {
     els.skillMentionMenu.hidden = true;
-    els.skillMentionMenu.innerHTML = "";
+    els.skillFilter.value = "";
+    els.skillOptions.replaceChildren();
   }
 }
 
@@ -1771,9 +1875,10 @@ function hasComposerPayload() {
 
 function renderPluginMentionMenu() {
   if (!els.pluginMentionMenu || !state.pluginMenuOpen) return;
-  if (state.pluginsLoading) {
+  if (state.pluginsLoading || state.pluginsError) {
     els.pluginMentionMenu.hidden = false;
-    els.pluginMentionMenu.innerHTML = `<div class="plugin-mention-state">${escapeHtml(t("pluginPickerLoading"))}</div>`;
+    const label = state.pluginsLoading ? t("pluginPickerLoading") : t("pluginPickerFailed", { message: state.pluginsError });
+    els.pluginMentionMenu.innerHTML = `<div class="plugin-mention-state">${escapeHtml(label)}</div>`;
     return;
   }
   const plugins = filteredPlugins();
@@ -1809,25 +1914,19 @@ function renderPluginMentionMenu() {
 
 function renderSkillMentionMenu() {
   if (!els.skillMentionMenu || !state.skillMenuOpen) return;
-  if (state.skillsLoading) {
-    els.skillMentionMenu.hidden = false;
-    els.skillMentionMenu.innerHTML = `<div class="plugin-mention-state">${escapeHtml(t("skillPickerLoading"))}</div>`;
-    return;
-  }
-  if (state.skillsError) {
-    els.skillMentionMenu.hidden = false;
-    els.skillMentionMenu.innerHTML = `<div class="plugin-mention-state">${escapeHtml(t("skillPickerFailed", { message: state.skillsError }))}</div>`;
-    return;
-  }
+  els.skillMentionMenu.hidden = false;
+  els.skillPickerButton.setAttribute("aria-expanded", "true");
+  // Keep the same search field across asynchronous catalog updates and IME input.
+  if (els.skillFilter.value !== state.skillQuery) els.skillFilter.value = state.skillQuery;
   const skills = filteredSkills();
   state.skillActiveIndex = Math.max(0, Math.min(state.skillActiveIndex, Math.max(skills.length - 1, 0)));
-  els.skillMentionMenu.hidden = false;
-  if (!skills.length) {
-    els.skillMentionMenu.innerHTML = `<div class="plugin-mention-state">${escapeHtml(t("skillPickerEmpty"))}</div>`;
+  if (state.skillsLoading || state.skillsError || !skills.length) {
+    const label = state.skillsLoading ? t("skillPickerLoading") : state.skillsError
+      ? t("skillPickerFailed", { message: state.skillsError }) : t("skillPickerEmpty");
+    els.skillOptions.innerHTML = `<div class="plugin-mention-state">${escapeHtml(label)}</div>`;
     return;
   }
-  els.skillMentionMenu.innerHTML = `
-    <div class="plugin-mention-heading">${escapeHtml(t("skillPickerTitle"))}</div>
+  els.skillOptions.innerHTML = `
     ${skills
       .map((skill, index) => {
         const active = index === state.skillActiveIndex ? " active" : "";
@@ -1842,7 +1941,7 @@ function renderSkillMentionMenu() {
             data-skill-index="${index}"
             title="${escapeHtml(skill.path || source)}"
           >
-            <span class="plugin-mention-icon skill-mention-icon fallback">/</span>
+            <span class="plugin-mention-icon skill-mention-icon fallback">$</span>
             <strong>${escapeHtml(skill.displayName || skill.name)}</strong>
             ${description}
           </button>
@@ -1850,6 +1949,8 @@ function renderSkillMentionMenu() {
       })
       .join("")}
   `;
+  if (state.skillActiveIndex === 0) els.skillOptions.scrollTop = 0;
+  else els.skillOptions.querySelector(".active")?.scrollIntoView({ block: "nearest" });
 }
 
 function updatePluginMentionMenu() {
@@ -1880,6 +1981,7 @@ function updateSkillMentionMenu() {
     return;
   }
   state.skillMenuOpen = true;
+  closePluginMentionMenu();
   state.skillQuery = match.query;
   state.skillTriggerStart = match.start;
   renderSkillMentionMenu();
@@ -1911,6 +2013,7 @@ function openSkillPickerMenu() {
   els.skillPickerButton?.setAttribute("aria-expanded", "true");
   els.skillPickerButton?.classList.add("active");
   renderSkillMentionMenu();
+  els.skillFilter.focus();
   loadSkills().catch(() => {});
 }
 
@@ -1948,6 +2051,61 @@ function selectActiveSkillMention() {
   if (!skill) return false;
   insertSkillMention(skill);
   return true;
+}
+
+function handleSkillKey(event) {
+  if (!state.skillMenuOpen || event.isComposing || event.keyCode === 229) return false;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    const count = filteredSkills().length;
+    if (count) {
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      state.skillActiveIndex = (state.skillActiveIndex + delta + count) % count;
+      renderSkillMentionMenu();
+    }
+  } else if (event.key === "Enter" || event.key === "Tab") {
+    if (!selectActiveSkillMention() && (event.key === "Tab" || event.target !== els.skillFilter)) return false;
+  } else if (event.key === "Escape") {
+    closeSkillMentionMenu();
+    els.composerInput.focus();
+  } else return false;
+  event.preventDefault();
+  return true;
+}
+
+function updateCommandMenu() {
+  const input = els.composerInput;
+  const prefix = input.value.toLowerCase();
+  els.commandMenu.hidden = input.disabled || !prefix.startsWith("/") || !"/compact".startsWith(prefix);
+}
+
+async function compactConversation() {
+  const threadId = state.selectedId;
+  const version = state.codexHomeVersion;
+  const current = () => state.selectedId === threadId && state.codexHomeVersion === version && !state.authLocked;
+  if (state.composerBusy || !state.config?.allowWrite || isSubagentView()) return;
+  els.commandMenu.hidden = true;
+  if (!threadId || threadId === DRAFT_THREAD_ID || state.imageLoading || state.imageAttachments.length
+    || (state.threadStatus?.thinking ?? state.selectedThread?.status?.running)) {
+    els.sendStatus.textContent = t("compactUnavailable");
+    return;
+  }
+  state.composerBusy = true;
+  renderComposerMode();
+  els.sendStatus.textContent = t("compactSending");
+  try {
+    await postJson("/api/compact", { threadId });
+    if (!current()) return;
+    state.composerDrafts.delete(threadId);
+    els.composerInput.value = "";
+    els.sendStatus.textContent = t("compactStarted");
+    refreshSoon(250);
+  } catch (error) {
+    if (current()) els.sendStatus.textContent = error.desktopOnly ? t("compactDesktopOnly") : t("compactFailed", { message: error.message });
+  } finally {
+    state.composerBusy = false;
+    renderComposerMode();
+    if (current() && shouldRefocusComposer()) els.composerInput.focus();
+  }
 }
 
 function renderModelControls(disabled) {
@@ -2045,11 +2203,12 @@ function renderComposerMode() {
   const stopMode = allowWrite && thinking && !hasComposerPayload();
   renderModelControls(inputDisabled || thinking);
   els.composerInput.disabled = inputDisabled;
-  els.attachButton.disabled = inputDisabled;
+  els.attachButton.disabled = inputDisabled || Boolean(state.imageLoading);
+  els.attachButton.title = t(state.selectedId === DRAFT_THREAD_ID ? "imageDraft" : "addImage");
   els.pluginPickerButton.disabled = inputDisabled;
   els.skillPickerButton.disabled = inputDisabled;
   filePicker.sync(inputDisabled);
-  els.sendButton.disabled = !canSend;
+  els.sendButton.disabled = !canSend || Boolean(state.imageLoading);
   els.sendButton.classList.toggle("stop-mode", stopMode);
   els.sendButton.setAttribute("aria-label", stopMode ? t("stopCurrentTask") : t("send"));
   els.sendButton.setAttribute("title", stopMode ? t("stopCurrentTask") : t("send"));
@@ -2058,6 +2217,7 @@ function renderComposerMode() {
   else if ([t("readonly"), t("subagentReadonly")].includes(els.sendStatus.textContent)) els.sendStatus.textContent = "";
   autoResizeComposerInput();
   if (els.composerInput.disabled) {
+    if (els.commandMenu) els.commandMenu.hidden = true;
     closePluginMentionMenu();
     closeSkillMentionMenu();
     closeImagePickerMenu();
@@ -2087,6 +2247,10 @@ function applyHomeContext(data) {
   userInputDialog.reset();
   filePicker.close();
   state.composerDrafts.clear();
+  state.imageLoading = null;
+  state.imageAttachments = [];
+  if (els.attachmentTray) renderImageAttachments();
+  if (els.commandMenu) els.commandMenu.hidden = true;
   state.modelSelections?.clear();
   state.modelContext = "";
   state.modelsRequest = null;
@@ -2121,6 +2285,7 @@ function applyHomeContext(data) {
   state.plugins = [];
   state.pluginsLoaded = false;
   state.pluginsLoading = false;
+  state.pluginsError = "";
   state.skills = [];
   state.skillsLoaded = false;
   state.skillsLoading = false;
@@ -2388,8 +2553,7 @@ function openSubagent(thread) {
     selectedId: state.selectedId, selectedThread: state.selectedThread,
     lastMessagesData: state.lastMessagesData, messageHistory: state.messageHistory,
     messagesSignature: state.messagesSignature, threadStatus: state.threadStatus,
-    subagents: state.subagents, scrollTop: els.messageList.scrollTop,
-    imageAttachments: state.imageAttachments
+    subagents: state.subagents, scrollTop: els.messageList.scrollTop
   });
   selectComposerThread(thread.id);
   state.selectedThread = { ...thread, isSubagent: true };
@@ -2399,10 +2563,8 @@ function openSubagent(thread) {
   state.threadStatus = null;
   state.subagents = [];
   state.subagentMenuOpen = false;
-  state.imageAttachments = [];
   closeImagePickerMenu();
   closeAccountPanel();
-  renderImageAttachments();
   renderSubagents();
   renderThreads();
   renderMessages({ thread: state.selectedThread, messages: [] });
@@ -2419,11 +2581,10 @@ function returnToParent() {
     selectedThread: parent.selectedThread,
     lastMessagesData: parent.lastMessagesData, messageHistory: parent.messageHistory,
     messagesSignature: parent.messagesSignature, threadStatus: parent.threadStatus,
-    subagents: parent.subagents, subagentMenuOpen: false, imageAttachments: parent.imageAttachments
+    subagents: parent.subagents, subagentMenuOpen: false
   });
   // Refresh discovery for the parent; its inline references were restored with its draft.
   renderComposerMode();
-  renderImageAttachments();
   renderSubagents();
   renderThreads();
   renderMessages(parent.lastMessagesData || { thread: parent.selectedThread, messages: [] });
@@ -2521,6 +2682,8 @@ els.newThreadButton.addEventListener("click", () => {
 els.refreshButton.addEventListener("click", async () => {
   if (els.refreshButton.disabled) return;
   els.refreshButton.disabled = true;
+  state.pluginsLoaded = false;
+  state.skillsLoaded = false;
   els.refreshButton.classList.add("is-refreshing");
   els.refreshButton.setAttribute("aria-busy", "true");
   try {
@@ -2592,7 +2755,8 @@ els.messageList.addEventListener("click", async (event) => {
   const approvalKind = container?.dataset.approvalKind || "command";
   const decision = button.dataset.decision || "";
   if (!requestId || !decision) return;
-  const submissionKey = approvalSubmissionKey(state.selectedId, requestId);
+  const turnId = container.dataset.turnId || undefined;
+  const submissionKey = approvalSubmissionKey(state.selectedId, requestId, turnId);
   const buttons = [...container.querySelectorAll(".approval-action")];
   buttons.forEach((item) => {
     item.disabled = true;
@@ -2603,6 +2767,7 @@ els.messageList.addEventListener("click", async (event) => {
     await postJson("/api/approval", {
       threadId: state.selectedId,
       requestId,
+      turnId,
       approvalKind,
       decision
     });
@@ -2697,14 +2862,16 @@ els.pluginPickerButton.addEventListener("click", () => {
 
 els.skillPickerButton.addEventListener("click", () => {
   if (els.skillPickerButton.disabled) return;
-  if (state.skillMenuOpen && state.skillTriggerStart < 0) {
-    closeSkillMentionMenu();
+  if (state.skillMenuOpen) {
+    if (state.skillTriggerStart < 0) closeSkillMentionMenu();
+    else els.skillFilter.focus();
     return;
   }
   openSkillPickerMenu();
 });
 
 document.addEventListener("click", (event) => {
+  if (!els.composerInput.contains(event.target) && !els.commandMenu.contains(event.target)) els.commandMenu.hidden = true;
   if (state.contextExpanded && !els.contextPanel.contains(event.target) && !els.contextSummary.contains(event.target)) closeContextPanel();
   if (state.accountExpanded && !els.accountPanel.contains(event.target) && !els.accountSummary.contains(event.target)) {
     closeAccountPanel();
@@ -2776,6 +2943,13 @@ els.composerInput.addEventListener("keydown", (event) => {
   if (event.isComposing || event.keyCode === 229) return;
   // Keep Enter available for line breaks on phones, including landscape mode.
   if (event.key === "Enter" && window.matchMedia("(max-width: 760px), (pointer: coarse)").matches) return;
+  if (!els.commandMenu.hidden && !event.shiftKey && ["Escape", "Tab", "Enter"].includes(event.key)) {
+    event.preventDefault();
+    els.commandMenu.hidden = true;
+    if (event.key === "Enter") void compactConversation();
+    if (event.key === "Tab") els.composerInput.insertText("/compact", 0, els.composerInput.value.length);
+    return;
+  }
   if (state.pluginMenuOpen) {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -2799,29 +2973,7 @@ els.composerInput.addEventListener("keydown", (event) => {
       return;
     }
   }
-  if (state.skillMenuOpen) {
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const count = filteredSkills().length;
-      if (count) {
-        const delta = event.key === "ArrowDown" ? 1 : -1;
-        state.skillActiveIndex = (state.skillActiveIndex + delta + count) % count;
-        renderSkillMentionMenu();
-      }
-      return;
-    }
-    if (event.key === "Enter" || event.key === "Tab") {
-      if (selectActiveSkillMention()) {
-        event.preventDefault();
-        return;
-      }
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeSkillMentionMenu();
-      return;
-    }
-  }
+  if (handleSkillKey(event)) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     if ((state.threadStatus?.thinking ?? state.selectedThread?.status?.running) && !hasComposerPayload()) return;
@@ -2835,12 +2987,14 @@ els.composerInput.addEventListener("input", () => {
   autoResizeComposerInput();
   updatePluginMentionMenu();
   updateSkillMentionMenu();
+  updateCommandMenu();
   renderComposerMode();
 });
 
 els.composerInput.addEventListener("click", () => {
   updatePluginMentionMenu();
   updateSkillMentionMenu();
+  updateCommandMenu();
 });
 
 els.composerInput.addEventListener("blur", () => {
@@ -2861,8 +3015,16 @@ els.pluginMentionMenu?.addEventListener("mousedown", (event) => {
 });
 
 els.skillMentionMenu?.addEventListener("mousedown", (event) => {
-  event.preventDefault();
+  if (event.target !== els.skillFilter) event.preventDefault();
 });
+
+els.skillFilter.addEventListener("input", () => {
+  state.skillQuery = els.skillFilter.value;
+  state.skillActiveIndex = 0;
+  renderSkillMentionMenu();
+});
+els.skillFilter.addEventListener("keydown", handleSkillKey);
+els.compactCommand.addEventListener("click", () => { void compactConversation(); });
 
 els.pluginMentionMenu?.addEventListener("click", (event) => {
   const button = event.target.closest(".plugin-mention-item");
@@ -2880,24 +3042,30 @@ els.skillMentionMenu?.addEventListener("click", (event) => {
 
 els.attachButton.addEventListener("click", () => {
   if (els.attachButton.disabled) return;
+  if (state.selectedId === DRAFT_THREAD_ID) {
+    els.sendStatus.textContent = t("imageDraft");
+    return;
+  }
   closePluginMentionMenu();
   closeSkillMentionMenu();
   toggleImagePickerMenu();
 });
 
-els.pickPhotoButton.addEventListener("click", () => {
+function pickImages(input) {
   closeImagePickerMenu();
-  els.imageInput.click();
-});
+  if (els.attachButton.disabled || state.selectedId === DRAFT_THREAD_ID) return;
+  input.dataset.context = JSON.stringify([state.codexHomeVersion, state.selectedId]);
+  input.click();
+}
 
-els.pickFileButton.addEventListener("click", () => {
-  closeImagePickerMenu();
-  els.imageFileInput.click();
-});
+els.pickPhotoButton.addEventListener("click", () => pickImages(els.imageInput));
+els.pickFileButton.addEventListener("click", () => pickImages(els.imageFileInput));
 
 async function handleImageInputChange(event) {
-  await addImageFiles(event.target.files);
+  const files = Array.from(event.target.files || []);
   event.target.value = "";
+  if (event.target.dataset.context !== JSON.stringify([state.codexHomeVersion, state.selectedId])) return;
+  await addImageFiles(files);
 }
 
 els.imageInput.addEventListener("change", handleImageInputChange);
@@ -2913,12 +3081,16 @@ els.attachmentTray.addEventListener("click", (event) => {
 
 els.composerForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (document.activeElement === els.skillFilter) return;
   closePluginMentionMenu();
+  closeSkillMentionMenu();
+  els.commandMenu.hidden = true;
   if (!state.config?.allowWrite || isSubagentView()) return;
   const thinking = Boolean(state.threadStatus?.thinking ?? state.selectedThread?.status?.running);
-  if (state.composerBusy) return;
+  if (state.composerBusy || state.imageLoading) return;
   const isDraftThread = state.selectedId === DRAFT_THREAD_ID;
   const message = els.composerInput.value;
+  if (message.trim().toLowerCase() === "/compact") return compactConversation();
   const sendMessage = composerSendMessage(message);
   const images = [...state.imageAttachments];
   if (!thinking && !sendMessage && !images.length) return;
@@ -2936,17 +3108,18 @@ els.composerForm.addEventListener("submit", async (event) => {
   els.sendStatus.textContent = "";
   try {
     if (stopping) {
-      await postJson("/api/interrupt", { threadId: state.selectedId });
+      await postJson("/api/interrupt", { threadId: state.selectedId, expectedTurnId: previousThreadStatus?.turnId });
       state.threadStatus = { ...(state.threadStatus || {}), thinking: false };
       state.messagesSignature = "";
       renderComposerMode();
       refreshSoon();
     } else {
-      const result = await postJson("/api/send", {
+      const result = await postThreadInput("/api/send", {
         message: sendMessage,
         threadId: isDraftThread ? null : state.selectedId,
         newThread: isDraftThread,
         steer: thinking,
+        expectedTurnId: thinking ? previousThreadStatus?.turnId : undefined,
         projectId: isDraftThread ? state.draftThread?.projectId || "" : "",
         ...(thinking ? {} : state.modelSelections.get(state.selectedId)),
         images: images.map(({ name, mimeType, data }) => ({ name, mimeType, data }))
@@ -2966,14 +3139,19 @@ els.composerForm.addEventListener("submit", async (event) => {
         state.pendingMessages = state.pendingMessages.filter((pending) => pending.id !== pendingMessageId);
         await loadThreads();
       }
+      const pending = state.pendingMessages.find((item) => item.id === pendingMessageId);
+      if (pending) {
+        pending.sending = false;
+        pending.queuedSubmissionId = result.queuedSubmissionId;
+      }
       if (result.queuedSubmissionId) {
-        const pending = state.pendingMessages.find((item) => item.id === pendingMessageId);
-        if (pending) pending.queuedSubmissionId = result.queuedSubmissionId;
         state.threadStatus = state.lastMessagesData?.status || previousThreadStatus;
-        state.messagesSignature = "";
-        renderCurrentMessages(true);
       } else {
         state.threadStatus = { ...(state.threadStatus || {}), thinking: true, turnId: result.turnId || state.threadStatus?.turnId || null };
+      }
+      if (pending) {
+        state.messagesSignature = "";
+        renderCurrentMessages(true);
       }
       renderComposerMode();
       refreshSoon(1200);
@@ -2992,7 +3170,7 @@ els.composerForm.addEventListener("submit", async (event) => {
       els.imageFileInput.value = "";
       renderImageAttachments();
     }
-    els.sendStatus.textContent = t(stopping ? "interruptFailed" : "sendFailed", { message: error.message });
+    els.sendStatus.textContent = error.cancelled ? error.message : t(stopping ? "interruptFailed" : "sendFailed", { message: error.message });
   } finally {
     state.composerBusy = false;
     renderProjectControls();

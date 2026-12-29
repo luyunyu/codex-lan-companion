@@ -1122,6 +1122,13 @@ h2 {
   margin-top: 12px;
 }
 
+.approval-hint {
+  color: var(--muted);
+  margin-top: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .approval-action {
   min-height: 32px;
   border: 1px solid rgba(134, 103, 23, 0.28);
@@ -1419,6 +1426,35 @@ h2 {
   display: none;
 }
 
+.skill-mention-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow: hidden;
+}
+
+#skillFilter {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 16px;
+  outline-color: var(--accent);
+}
+
+#skillOptions {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+#compactHint {
+  white-space: normal;
+}
+
 .plugin-mention-heading,
 .plugin-mention-state {
   color: var(--muted);
@@ -1565,11 +1601,11 @@ h2 {
 
 .send-status {
   min-height: 0;
-  overflow: hidden;
+  max-height: 5em;
+  overflow: auto;
   color: #b42318;
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .send-status:empty {

@@ -12,8 +12,10 @@ import qrcode from "qrcode-terminal";
 import { readDesktopIpcVersions, desktopRequestEnvelope, desktopStartTurnParams, desktopThreadAvailableBroadcast, desktopSteerTurnParams } from "./lib/desktop-ipc-protocol.js";
 import { userInputRequest, validateUserInputAnswers, userInputReplyText, answeredUserInputIds, userInputResolved, userInputAnswered, desktopUserInputState, desktopPendingAsyncInputIds, desktopAsyncInputReplyMode } from "./lib/user-input-requests.js";
 import { desktopUserInput } from "./lib/desktop-user-input.js";
+import { readAccountThreadIds, readInstalledPlugins, visibleOwnerIds } from "./lib/native-catalog.js";
 import { readNativeSkills, assertAvailableSkillReferences } from "./lib/native-skills.js";
-import { startSharedQueuedTurn } from "./lib/shared-app-server.js";
+import { approvalChoices, approvalResult } from "./lib/approval-decisions.js";
+import { verifiedSharedSocket, compactSharedThread, interruptSharedTurn, pendingSharedRequests, respondSharedRequest, readSharedThreadSettings, startSharedQueuedTurn, steerSharedTurn } from "./lib/shared-app-server.js";
 import { deliverThreadInput } from "./lib/thread-delivery.js";
 import { AppServerThreadClient } from "./lib/app-server-thread.js";
 import { readModelCatalog, readRolloutModelSettings, mergeModelSettings, validateModelSettings } from "./lib/model-settings.js";
@@ -21,6 +23,7 @@ import { findSkillFiles, projectSkillRoots } from "./lib/skill-discovery.js";
 import { projectCatalog, withThreadProjects, threadPage } from "./lib/thread-projects.js";
 import { fileBrowserRoots, listProjectDirectory } from "./lib/project-files.js";
 import { ThreadStatusReader } from "./lib/thread-status.js";
+import { applyTurnTiming, mergeRolloutMessages } from "./lib/rollout-messages.js";
 import { stripInjectedUserContext } from "./lib/user-message-content.js";
 import { readRolloutHistoryWindow, rolloutHistoryFiles } from "./lib/rollout-history.js";
 import { subagentInfo, sidebarThreadPage, childThreads, SessionMetadataReader } from "./lib/subagent-threads.js";
@@ -515,9 +518,11 @@ async function readPluginIconDataUrl(manifest, manifestPath) {
 }
 
 async function getPlugins() {
-  const homeState = await refreshCodexHomeContext({ source: "plugins" });
+  const homeState = await refreshCodexHomeContext({ source: "plugins", force: true });
+  const installed = await readInstalledPlugins({ cli: CODEX_CLI, home: homeState.home });
+  const enabled = installed && new Set(installed.map((plugin) => plugin.uri));
   const cacheRoot = path.join(homeState.home, "plugins", "cache");
-  const manifests = await findPluginManifests(cacheRoot);
+  const manifests = enabled?.size === 0 ? [] : await findPluginManifests(cacheRoot);
   const byUri = new Map();
   for (const manifestPath of manifests) {
     try {
@@ -538,6 +543,7 @@ async function getPlugins() {
           ""
       );
       const uri = `plugin://${name}@${marketplace}`;
+      if (enabled && !enabled.has(uri)) continue;
       const iconDataUrl = await readPluginIconDataUrl(manifest, manifestPath);
       byUri.set(uri, {
         name,
@@ -551,7 +557,14 @@ async function getPlugins() {
       // Ignore stale or partially installed plugin cache entries.
     }
   }
-  const plugins = [...byUri.values()].sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }));
+  if ((await refreshCodexHomeContext({ force: true })).version !== homeState.version) {
+    throw Object.assign(new Error("Codex account changed. Refresh the plugin list."), { status: 409 });
+  }
+  // Cache files supply icons only. Fall back to manifests for older CLIs
+  // that explicitly reject plugin/installed, never on a valid empty result.
+  const plugins = (installed === null ? [...byUri.values()] : installed.map((plugin) => ({
+    ...plugin, description: compactPluginDescription(plugin.description), iconDataUrl: byUri.get(plugin.uri)?.iconDataUrl || ""
+  }))).sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }));
   return {
     plugins,
     codexHome: homeState.home,
@@ -560,7 +573,7 @@ async function getPlugins() {
 }
 
 async function getSkills(threadId, projectId = "") {
-  const homeState = await refreshCodexHomeContext({ source: "skills" });
+  const homeState = await refreshCodexHomeContext({ source: "skills", force: true });
   // Resolve the directory from known conversations, never a browser-supplied path.
   const thread = threadId ? (await getThreads()).find((row) => row.id === threadId) : null;
   if (threadId && !thread) {
@@ -604,6 +617,9 @@ async function getSkills(threadId, projectId = "") {
       // A skill removed after discovery is no longer selectable.
     }
   }
+  if ((await refreshCodexHomeContext({ force: true })).version !== homeState.version) {
+    throw Object.assign(new Error("Codex account changed. Refresh the skill list."), { status: 409 });
+  }
   const skills = [...byUri.values()].sort((a, b) => a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" }));
   return {
     skills,
@@ -615,6 +631,7 @@ async function getSkills(threadId, projectId = "") {
 
 function clearHomeScopedCaches() {
   accountCacheGeneration += 1;
+  modelCatalogCache = null;
   rolloutPathCacheGeneration += 1;
   sessionRolloutPathCache = null;
   clearThreadsCache();
@@ -707,7 +724,7 @@ function maybeUpdateCodexHomeFromMessage(message) {
 async function fileSignature(filePath) {
   try {
     const stat = await fs.stat(filePath);
-    return `${filePath}:${stat.size}:${Math.round(stat.mtimeMs)}`;
+    return `${filePath}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
   } catch {
     return `${filePath}:missing`;
   }
@@ -1328,9 +1345,10 @@ class DesktopCodexIpcClient {
     return this.request("thread-owner-discovery", { hostId: "local", conversationId: threadId });
   }
 
-  async interruptTurn(threadId) {
+  async interruptTurn(threadId, expectedTurnId) {
     await this.ensureReady();
     return this.request("thread-follower-interrupt-turn", {
+      ...(expectedTurnId && this.protocol.versions["thread-follower-interrupt-turn"] >= 4 ? { expectedTurnId } : {}),
       conversationId: threadId
     });
   }
@@ -1440,6 +1458,10 @@ async function readAuthProfile() {
     email: idClaims.email || accessClaims.email || "",
     sub: idClaims.sub || accessClaims.sub || "",
     authMode: auth.auth_mode || "",
+    // Only used server-side to check ownership of rows returned by a local CLI.
+    accountId: auth.tokens?.account_id || "",
+    userId: accessClaims["https://api.openai.com/auth"]?.chatgpt_user_id
+      || idClaims["https://api.openai.com/auth"]?.chatgpt_user_id || "",
     tokenPlan: planClaim || ""
   };
 }
@@ -1459,28 +1481,8 @@ function extractTelemetryAccount(body) {
   };
 }
 
-function accountFilterFromMap(latestByThread, currentEmail) {
-  const knownEmails = new Set([...latestByThread.values()].map((account) => account.email).filter(Boolean));
-  if (!knownEmails.size) return null;
-
-  const allowedThreadIds = new Set(
-    [...latestByThread.entries()].filter(([, account]) => account.email === currentEmail).map(([threadId]) => threadId)
-  );
-  return {
-    currentEmail,
-    knownEmails,
-    allowedThreadIds,
-    mappedThreadIds: new Set(latestByThread.keys()),
-    active: knownEmails.has(currentEmail) || allowedThreadIds.size > 0
-  };
-}
-
-async function refreshThreadAccountMap(homeState, logsDb, threadIds) {
-  const existing =
-    threadAccountCache?.home === homeState.home && threadAccountCache?.version === homeState.version
-      ? threadAccountCache
-      : null;
-  const requested = [...new Set(threadIds.map((id) => String(id || "").trim()).filter(Boolean))];
+async function legacyAccountFilter(logsDb, requested, currentEmail) {
+  if (!currentEmail || !existsSync(logsDb)) return null;
   const valuesSql = requested.map((id) => `('${sqlString(id)}')`).join(",");
   // Probe each thread through the indexed thread_id timeline; scanning all telemetry bodies is prohibitively slow on large logs databases.
   const rows = requested.length
@@ -1501,71 +1503,75 @@ async function refreshThreadAccountMap(homeState, logsDb, threadIds) {
         `
       )
     : [];
-  const latestByThread = new Map(existing?.latestByThread || []);
-  const checkedThreadIds = new Set(existing?.checkedThreadIds || []);
+  const mappedThreadIds = new Set();
+  const allowedThreadIds = new Set();
   for (const row of rows) {
-    const threadId = String(row.threadId || "").trim();
-    if (!threadId) continue;
-    checkedThreadIds.add(threadId);
     const account = extractTelemetryAccount(row.body);
-    if (account?.email) latestByThread.set(threadId, account);
+    if (!account?.email) continue;
+    mappedThreadIds.add(row.threadId);
+    if (account.email === currentEmail) allowedThreadIds.add(row.threadId);
   }
+  return { mappedThreadIds, allowedThreadIds };
+}
 
-  threadAccountCache = {
-    home: homeState.home,
-    version: homeState.version,
-    latestByThread,
-    checkedThreadIds,
-    cachedAt: Date.now()
-  };
-  return threadAccountCache;
+async function accountVisibility(homeState, requested) {
+  const { home } = homeState;
+  const { stateDb, logsDb } = codexPaths(home);
+  const profile = await readAuthProfile();
+  const columns = existsSync(stateDb) ? await runSqlJsonFromDb(stateDb, "PRAGMA table_info(threads);") : [];
+  const names = new Set(columns.map((column) => column.name));
+  if (!names.has("creator_account_id") && !names.has("creator_user_id")) return legacyAccountFilter(logsDb, requested, normalizeEmail(profile.email));
+
+  // The CLI's account-scoped list also knows how to handle migrated threads
+  // without creator metadata. A signed-out CLI can return *every* account.
+  const signedIn = Boolean(profile.accountId || profile.userId || profile.email || profile.authMode === "chatgpt");
+  const native = signedIn ? await readAccountThreadIds({ cli: CODEX_CLI, home }) : null;
+  const optional = (column) => names.has(column) ? column : "NULL";
+  const owners = await runSqlJsonFromDb(stateDb, `
+    SELECT id, ${optional("creator_account_id")} AS accountId,
+           ${optional("creator_user_id")} AS userId,
+           ${optional("attached_thread_parent_id")} AS attachedParentId,
+           ${optional("has_user_event")} AS hasUserEvent,
+           CASE WHEN json_valid(source) THEN json_extract(source, '$.subagent.thread_spawn.parent_thread_id') END AS parentId
+    FROM threads;
+  `);
+  const mappedThreadIds = new Set([...requested, ...owners.map((row) => row.id)]);
+  const allowedThreadIds = visibleOwnerIds(owners, native, profile, signedIn);
+  return { mappedThreadIds, allowedThreadIds };
 }
 
 async function readThreadAccountFilter(threadIds = []) {
-  const homeState = await refreshCodexHomeContext();
-  const profile = await readAuthProfile();
-  const currentEmail = normalizeEmail(profile.email);
-  if (!currentEmail) return null;
-
-  const { logsDb } = codexPaths(homeState.home);
-  if (!existsSync(logsDb)) return null;
-
-  const now = Date.now();
-  const cached =
-    threadAccountCache?.home === homeState.home && threadAccountCache?.version === homeState.version
-      ? threadAccountCache
-      : null;
-  const requested = [...new Set(threadIds.map((id) => String(id || "").trim()).filter(Boolean))];
-  const missing = requested.filter((id) => !cached?.checkedThreadIds?.has(id));
-  if (cached && !missing.length && now - cached.cachedAt < THREAD_ACCOUNT_CACHE_MS) {
-    return accountFilterFromMap(cached.latestByThread, currentEmail);
-  }
-
+  const scope = await refreshCodexHomeContext({ force: true });
+  const requested = [...new Set(threadIds.filter(Boolean))];
+  if (!requested.length) return null;
+  const cached = threadAccountCache;
+  if (cached?.version === scope.version && cached.home === scope.home && Date.now() - cached.cachedAt < THREAD_ACCOUNT_CACHE_MS
+    && requested.every((id) => cached.checked.has(id))) return cached.filter;
   if (threadAccountRefreshInFlight) {
     await threadAccountRefreshInFlight;
     return readThreadAccountFilter(requested);
   }
-  threadAccountRefreshInFlight = refreshThreadAccountMap(homeState, logsDb, missing.length ? missing : requested).finally(() => {
-    threadAccountRefreshInFlight = null;
+  const checked = new Set([...(cached?.checked || []), ...requested]);
+  const work = accountVisibility(scope, [...checked]).then(async (filter) => {
+    if ((await refreshCodexHomeContext({ force: true })).version !== scope.version) {
+      throw Object.assign(new Error("Codex account changed. Refresh the conversation."), { status: 409 });
+    }
+    for (const id of filter?.mappedThreadIds || []) checked.add(id);
+    threadAccountCache = { home: scope.home, version: scope.version, checked, filter, cachedAt: Date.now() };
+    return filter;
   });
-  const refreshed = await threadAccountRefreshInFlight;
-  return accountFilterFromMap(refreshed.latestByThread, currentEmail);
+  threadAccountRefreshInFlight = work;
+  try { return await work; } finally {
+    if (threadAccountRefreshInFlight === work) threadAccountRefreshInFlight = null;
+  }
 }
 
-async function filterRowsForCurrentAccount(rows, idSelector = (row) => row.id, preserveIds = []) {
-  const rowIds = rows.map((row) => idSelector(row));
-  const filter = await readThreadAccountFilter(rowIds);
-  if (!filter?.active) return { rows, accountFiltered: false, accountEmail: filter?.currentEmail || "" };
-  const desktopVisibleIds = codexIpcClient?.getDesktopConversationIds?.() || codexIpcClient?.getRecentConversationIds?.() || new Set();
-  const preserved = new Set(preserveIds.map((id) => String(id || "").trim()).filter(Boolean));
-  return {
-    rows: rows.filter((row) => {
-      const id = String(idSelector(row) || "");
-      return filter.allowedThreadIds.has(id) || desktopVisibleIds.has(id) || preserved.has(id) || !filter.mappedThreadIds.has(id);
-    }),
-    accountFiltered: true,
-    accountEmail: filter.currentEmail
-  };
+async function filterRowsForCurrentAccount(rows) {
+  const filter = await readThreadAccountFilter(rows.map((row) => row.id));
+  if (!filter) return { rows };
+  // A selected ID, a historical index row or a Desktop broadcast cannot
+  // override an explicit account decision.
+  return { rows: rows.filter((row) => !filter.mappedThreadIds.has(row.id) || filter.allowedThreadIds.has(row.id)) };
 }
 
 function normalizeRateLimitWindow(limit) {
@@ -1886,7 +1892,7 @@ async function resolveNewThreadProject(projectId) {
 }
 
 async function getProjectFiles(params) {
-  const homeState = await refreshCodexHomeContext({ source: "files" });
+  const homeState = await refreshCodexHomeContext({ source: "files", force: true });
   const threadId = params.get("threadId");
   const projectId = params.get("projectId");
   let roots;
@@ -1931,14 +1937,16 @@ async function addThreadStatuses(page) {
   return page;
 }
 
-async function getThreads({ preserveIds = [] } = {}) {
-  const preserveKey = [...new Set(preserveIds.map((id) => String(id || "").trim()).filter(Boolean))].sort().join(",");
+async function getThreads() {
+  // A selected thread must pass the same visibility checks as any other ID.
+  const { version } = await refreshCodexHomeContext({ force: true, source: "threads" });
+  const scopeKey = String(version);
   const now = Date.now();
-  if (threadsCache?.key === preserveKey && now - threadsCache.cachedAt < THREADS_CACHE_MS) return threadsCache.value;
-  if (threadsInFlight?.key === preserveKey) return threadsInFlight.promise;
+  if (threadsCache?.key === scopeKey && now - threadsCache.cachedAt < THREADS_CACHE_MS) return threadsCache.value;
+  if (threadsInFlight?.key === scopeKey) return threadsInFlight.promise;
 
-  const promise = loadThreadsUncached({ preserveIds, preserveKey });
-  threadsInFlight = { key: preserveKey, promise };
+  const promise = loadThreadsUncached({ scopeKey });
+  threadsInFlight = { key: scopeKey, promise };
   try {
     return await promise;
   } finally {
@@ -1963,12 +1971,13 @@ async function hydrateThreadSources(rows) {
   return rows.filter((row) => !isGuardianThread(row));
 }
 
-async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) {
+async function loadThreadsUncached({ scopeKey = "" } = {}) {
   const generation = threadsCacheGeneration;
   const loadStartedAt = Date.now();
   const timings = [];
   const markTiming = (label, startedAt) => timings.push(`${label}=${Date.now() - startedAt}ms`);
-  const { stateDb, sessionIndex } = codexPaths((await refreshCodexHomeContext()).home);
+  const scope = await refreshCodexHomeContext();
+  const { stateDb } = codexPaths(scope.home);
   const appendRecentIpcRows = (rows, excludedIds = new Set()) => {
     const seen = new Set(rows.map((row) => String(row.id || "")));
     const recentRows = codexIpcClient?.getDesktopConversationRows?.() || codexIpcClient?.getRecentConversationRows?.() || [];
@@ -1991,8 +2000,10 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
       const sessionIndexTitles = await readSessionIndexTitleMap();
       markTiming("sessionIndexTitles", stageStartedAt);
       stageStartedAt = Date.now();
+      const columns = new Set((await runSqlJson("PRAGMA table_info(threads);")).map((column) => column.name));
       const rows = await runSqlJson(`
         SELECT id, title, rollout_path AS rolloutPath, created_at_ms AS createdAtMs,
+               ${columns.has("attached_thread_parent_id") ? "attached_thread_parent_id" : "NULL"} AS attachedParentId,
                updated_at_ms AS updatedAtMs, archived, preview, cwd, model, source AS threadSource
         FROM threads
         ORDER BY updated_at_ms DESC, updated_at DESC;
@@ -2005,14 +2016,11 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
           ELSE 0 END;
       `);
       markTiming("stateDb", stageStartedAt);
-      stageStartedAt = Date.now();
-      const filtered = await filterRowsForCurrentAccount(rows, (row) => row.id, preserveIds);
-      markTiming("accountFilterState", stageStartedAt);
       const excludedIds = new Set([
-        ...rows.filter((row) => (isArchivedThread(row) && !subagentInfo(row).isSubagent) || isGuardianThread(row)).map((row) => String(row.id || "")),
+        ...rows.filter((row) => row.attachedParentId || (isArchivedThread(row) && !subagentInfo(row).isSubagent) || isGuardianThread(row)).map((row) => String(row.id || "")),
         ...guardianRows.map((row) => String(row.id || ""))
       ]);
-      const stateRows = filtered.rows.filter((row) => (!isArchivedThread(row) || subagentInfo(row).isSubagent) && !isGuardianThread(row)).map((row) => ({
+      const stateRows = rows.filter((row) => !excludedIds.has(String(row.id))).map((row) => ({
         id: row.id,
         title: displayThreadTitle(row, sessionIndexTitles),
         rolloutPath: row.rolloutPath,
@@ -2028,10 +2036,7 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
       stageStartedAt = Date.now();
       const sessionRows = await readSessionIndexRows();
       markTiming("sessionIndexRows", stageStartedAt);
-      stageStartedAt = Date.now();
-      const indexFiltered = await filterRowsForCurrentAccount(sessionRows, (row) => row.id, preserveIds);
-      markTiming("accountFilterIndex", stageStartedAt);
-      const indexRows = indexFiltered.rows.filter((row) => !isGuardianThread(row) && !seen.has(String(row.id || "")) && !excludedIds.has(String(row.id || "")));
+      const indexRows = sessionRows.filter((row) => !isGuardianThread(row) && !seen.has(String(row.id || "")) && !excludedIds.has(String(row.id || "")));
       stageStartedAt = Date.now();
       value = appendRecentIpcRows([...stateRows, ...indexRows], excludedIds);
       markTiming("appendIpc", stageStartedAt);
@@ -2040,21 +2045,24 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
       const rows = await readSessionIndexRows();
       markTiming("sessionIndexRows", stageStartedAt);
       stageStartedAt = Date.now();
-      const filtered = await filterRowsForCurrentAccount(rows, (row) => row.id, preserveIds);
-      markTiming("accountFilterIndex", stageStartedAt);
-      stageStartedAt = Date.now();
-      value = appendRecentIpcRows(filtered.rows.filter((row) => !isGuardianThread(row)));
+      value = appendRecentIpcRows(rows.filter((row) => !isGuardianThread(row)));
       markTiming("appendIpc", stageStartedAt);
     }
+    const filterStartedAt = Date.now();
+    value = (await filterRowsForCurrentAccount(value)).rows;
+    markTiming("accountFilter", filterStartedAt);
     value = await hydrateThreadSources(value);
+    if ((await refreshCodexHomeContext({ force: true })).version !== scope.version) {
+      throw Object.assign(new Error("Codex account changed. Refresh the conversation list."), { status: 409 });
+    }
     const elapsedMs = Date.now() - loadStartedAt;
     if (elapsedMs > SLOW_POLL_REQUEST_MS) {
       logInfo(`[threads:slow] loadThreadsUncached ${elapsedMs}ms rows=${value.length} ${timings.join(" ")}`);
     }
-    if (generation === threadsCacheGeneration) threadsCache = { key: preserveKey, cachedAt: Date.now(), value };
+    if (generation === threadsCacheGeneration) threadsCache = { key: scopeKey, cachedAt: Date.now(), value };
     return value;
   } catch (error) {
-    if (threadsCache?.key === preserveKey && Date.now() - threadsCache.cachedAt < THREADS_STALE_CACHE_MS) {
+    if (threadsCache?.key === scopeKey && Date.now() - threadsCache.cachedAt < THREADS_STALE_CACHE_MS) {
       logError(`[cache:stale] GET /api/threads using cached threads after refresh failed: ${error?.message || error}`);
       return threadsCache.value;
     }
@@ -2063,22 +2071,28 @@ async function loadThreadsUncached({ preserveIds = [], preserveKey = "" } = {}) 
 }
 
 async function findThread(id) {
-  const recentIpcThread =
-    (codexIpcClient?.getDesktopConversationRows?.() || codexIpcClient?.getRecentConversationRows?.() || []).find((row) => row.id === String(id)) ||
-    null;
-  const sessionIndexTitles = await readSessionIndexTitleMap();
-  const rows = await runSqlJson(`
-    SELECT id, title, rollout_path AS rolloutPath, updated_at_ms AS updatedAtMs, cwd, archived
-    FROM threads
-    WHERE id = '${sqlString(id)}'
-    LIMIT 1;
-  `);
-  if (!rows[0]) {
-    const indexedThread = (await readSessionIndexRows()).find((row) => row.id === String(id));
-    if (indexedThread) return indexedThread;
-    return recentIpcThread;
+  const scope = await refreshCodexHomeContext({ force: true });
+  const { stateDb } = codexPaths(scope.home);
+  if (existsSync(stateDb)) {
+    const columns = new Set((await runSqlJsonFromDb(stateDb, "PRAGMA table_info(threads);")).map((column) => column.name));
+    const [row] = await runSqlJsonFromDb(stateDb, `
+      SELECT id, title, rollout_path AS rolloutPath, updated_at_ms AS updatedAtMs, cwd, archived,
+             source AS threadSource, model,
+             ${columns.has("reasoning_effort") ? "reasoning_effort" : "NULL"} AS reasoningEffort,
+             ${columns.has("attached_thread_parent_id") ? "attached_thread_parent_id" : "NULL"} AS attachedParentId
+      FROM threads WHERE id = '${sqlString(id)}' LIMIT 1;
+    `);
+    if (row) {
+      if (row.attachedParentId || isGuardianThread(row) || (isArchivedThread(row) && !subagentInfo(row).isSubagent)) return null;
+      if (!(await filterRowsForCurrentAccount([row])).rows.length) return null;
+      const title = displayThreadTitle(row, await readSessionIndexTitleMap());
+      if ((await refreshCodexHomeContext({ force: true })).version !== scope.version) return null;
+      return { ...row, title };
+    }
   }
-  return { ...rows[0], title: displayThreadTitle(rows[0], sessionIndexTitles) };
+  // Legacy index-only and IPC-only threads use the same filtered catalog.
+  const match = (await getThreads()).find((row) => row.id === String(id));
+  return match ? { ...match } : null;
 }
 
 function resolveRolloutPath(rolloutPath) {
@@ -2339,7 +2353,8 @@ function interactionContent(payload) {
     params?.file_path,
     request?.file_path,
     payload?.grant_root,
-    params?.grant_root
+    params?.grant_root,
+    params?.grantRoot
   );
   const prompt = firstString(
     payload?.message,
@@ -2372,6 +2387,9 @@ function interactionContent(payload) {
     command ? `Command: ${command}` : "",
     pathValue ? `Path: ${pathValue}` : "",
     firstString(toolArguments?.workdir, params?.workdir, params?.cwd) ? `Workdir: ${firstString(toolArguments?.workdir, params?.workdir, params?.cwd)}` : "",
+    payload?.method === "item/permissions/requestApproval" && params.permissions
+      ? `Permissions: ${JSON.stringify(params.permissions)}` : "",
+    params.additionalPermissions ? `Additional permissions: ${JSON.stringify(params.additionalPermissions)}` : "",
     choices.length ? `Options: ${choices.map((option) => firstString(option?.label, option?.title, option?.id, option)).filter(Boolean).join(", ")}` : ""
   ].filter(Boolean);
   if (lines.length) return lines.join("\n\n");
@@ -2452,6 +2470,7 @@ function messageFromInteractionEvent(timestamp, payload, meta = {}) {
     requestId: inputRequest ? String(interactionRequestId(payload) ?? inputRequest.sourceId) : interactionRequestId(payload),
     approvalKind,
     canApprove: Boolean(approvalKind),
+    ...(approvalKind ? approvalChoices(payload) : {}),
     ...(inputRequest ? { inputRequest, canRespond: inputRequest.mode === "async" || ["desktop-ipc", "app-server"].includes(meta.source) } : {}),
     content: inputRequest ? inputRequest.questions.map((question) => question.title).join("\n\n") : interactionContent(payload),
     requiresDesktopAction: true
@@ -2487,6 +2506,7 @@ function preferredInteractionMessage(existing, candidate) {
   const display = String(candidate?.content || "").length < String(existing?.content || "").length ? candidate : existing;
   const live = candidateIsLive ? candidate : existingIsLive ? existing : null;
   if (!live) return display;
+  if (live.source === "app-server" && live.inputRequest?.mode !== "async") return live;
   const inputReplyMode = existing.inputReplyMode === "follow-up" || candidate.inputReplyMode === "follow-up"
     ? "follow-up" : existing.inputReplyMode || candidate.inputReplyMode;
   return {
@@ -2494,7 +2514,9 @@ function preferredInteractionMessage(existing, candidate) {
     source: live.source,
     requestId: live.requestId || display.requestId,
     approvalKind: live.approvalKind || display.approvalKind,
-    canApprove: live.canApprove || display.canApprove,
+    canApprove: live.canApprove,
+    availableDecisions: live.availableDecisions,
+    hasAdditionalDecisions: live.hasAdditionalDecisions,
     ...(live.inputRequest ? { inputRequest: live.inputRequest, canRespond: live.canRespond } : {}),
     ...(inputReplyMode ? { inputReplyMode } : {}),
     requiresDesktopAction: Boolean(live.requiresDesktopAction || display.requiresDesktopAction),
@@ -2507,7 +2529,8 @@ function dedupeInteractionMessages(messages) {
   const byKey = new Map();
   const result = [];
   for (const message of messages) {
-    const key = interactionDedupeKey(message);
+    const key = message.source === "app-server" && message.inputRequest?.mode !== "async"
+      ? JSON.stringify(["live", message.requestId]) : interactionDedupeKey(message);
     if (!key) {
       result.push(message);
       continue;
@@ -2881,15 +2904,6 @@ function parseRolloutLine(line, state, sourceOffset) {
           status: entry.payload.type === "task_complete" ? "completed" : "interrupted",
           timestamp: entry.timestamp, sourceOffset, lineNumber: state.lineNumber
         });
-        if (turnId && state.assistantMessagesByTurn.has(turnId)) {
-          const message = state.assistantMessagesByTurn.get(turnId);
-          const durationMs = Number.isFinite(explicitDurationMs) && explicitDurationMs >= 0
-            ? explicitDurationMs
-            : Number.isFinite(startedAtMs) && Number.isFinite(completedAtMs) ? Math.max(0, completedAtMs - startedAtMs) : NaN;
-          if (Number.isFinite(durationMs)) message.durationMs = durationMs;
-          message.turnStatus = entry.payload.type === "task_complete" ? "completed" : "interrupted";
-          if (Number.isFinite(completedAtMs)) message.completedAtMs = completedAtMs;
-        }
         if (turnId) state.openTurns.delete(turnId);
         if (!state.latestTurn || state.latestTurn.turnId === turnId) {
           state.latestTurn = { ...(state.latestTurn || { turnId, startedAtMs: null }), status: entry.payload.type === "task_complete" ? "completed" : "interrupted" };
@@ -2916,7 +2930,6 @@ function parseRolloutLine(line, state, sourceOffset) {
         const message = { ...msg, lineNumber: state.lineNumber, sourceOffset };
         if (message.kind === "reasoning") state.reasoningEvents.push(message);
         else state.eventMessages.push(message);
-        if (message.role === "assistant" && message.turnId) state.assistantMessagesByTurn.set(message.turnId, message);
       }
       return;
     }
@@ -2939,6 +2952,8 @@ function parseRolloutLine(line, state, sourceOffset) {
       }
       const msg = messageFromResponseItem(entry.timestamp, entry.payload);
       if (!hasDisplayableMessageContent(msg)) return;
+      Object.assign(msg, messageMeta, { turnId: entry.payload.internal_chat_message_metadata_passthrough?.turn_id
+        || entry.payload.turn_id || messageMeta.turnId });
       if (msg.kind === "reasoning") state.reasoningFallbacks.push({ ...msg, lineNumber: state.lineNumber, sourceOffset });
       else state.fallbackMessages.push({ ...msg, lineNumber: state.lineNumber, sourceOffset });
     }
@@ -2954,9 +2969,9 @@ function parseRolloutLine(line, state, sourceOffset) {
 }
 
 function rolloutResultFromState({ filePath, stat, nowMs, state, partial = false }) {
-  const chatSource = state.eventMessages.length || state.preferredChatSource === "event" ? "event" : "response";
-  const chatMessages = (chatSource === "event" ? state.eventMessages : state.fallbackMessages)
-    .filter((message) => message.role === "user" || message.role === "assistant");
+  const chatSource = state.eventMessages.length ? (state.fallbackMessages.length ? "mixed" : "event") : "response";
+  const chatMessages = mergeRolloutMessages(state.eventMessages, state.fallbackMessages);
+  applyTurnTiming(chatMessages, state.turns);
   const activeTurnLastUpdatedAtMs = state.activeTurn
     ? Math.max(state.activeTurn.startedAtMs || 0, state.lastEntryAtMs || 0, Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : 0)
     : null;
@@ -2975,7 +2990,7 @@ function rolloutResultFromState({ filePath, stat, nowMs, state, partial = false 
     message.requiresDesktopAction = Boolean(!answered && (input ? currentInputTurn : visibleActiveTurn && (!message.turnId || message.turnId === visibleActiveTurn.turnId)));
     if (input?.mode === "async") message.inputReplyMode = inputTurn?.status === "completed" ? "follow-up" : "steer";
   }
-  const reasoningMessages = state.reasoningEvents.length ? state.reasoningEvents : state.reasoningFallbacks;
+  const reasoningMessages = mergeRolloutMessages(state.reasoningEvents, state.reasoningFallbacks);
   const pendingInteractions = state.interactionMessages.filter((message) => message.requiresDesktopAction);
   const activeTurnWaitMs = visibleActiveTurn?.startedAtMs ? nowMs - visibleActiveTurn.startedAtMs : 0;
   return {
@@ -3034,7 +3049,6 @@ async function parseRolloutTail(filePath, stat, limit, nowMs, before = null) {
     window = await readRolloutHistoryWindow(filePath, { before: cursor, size: stat.size, files: stat.historyFiles, maxBytes, mapLine: mapRolloutHistoryLine });
     entries = window.entries.concat(entries);
     const state = createRolloutParseState(stat, nowMs);
-    if (before != null) state.preferredChatSource = messageCache.get(filePath)?.result?.chatSource;
     for (const { line, offset } of entries) parseRolloutLine(line, state, offset);
     result = rolloutResultFromState({ filePath, stat, nowMs, state, partial: window.startOffset > 0 });
     cursor = window.startOffset;
@@ -3071,6 +3085,7 @@ async function parseRolloutTail(filePath, stat, limit, nowMs, before = null) {
     scanRemaining -= scanned;
     lifecycleCursor = older.startOffset;
   }
+  applyTurnTiming(result.messages, result.turns);
   if (before == null && result.partial && !result.status.startedAtMs) {
     // The message window may omit task_started; reuse the sidebar's bounded
     // lifecycle reader without retaining or exposing tool records.
@@ -3140,7 +3155,7 @@ async function getMessages(id, { limit = DEFAULT_MESSAGE_LIMIT, before = null } 
   }
   if (before == null) {
     const home = codexPaths().home;
-    const rows = await getThreads({ preserveIds: [id] });
+    const rows = await getThreads();
     if (codexPaths().home !== home) {
       const error = new Error("Codex home changed; refresh the conversation.");
       error.status = 409;
@@ -3160,7 +3175,9 @@ async function getMessages(id, { limit = DEFAULT_MESSAGE_LIMIT, before = null } 
   const events = (codexIpcClient?.events || []).filter((event) => String(codexIpcClient.conversationIdFromMessage(event.message)) === String(id));
   const desktopInputState = desktopUserInputState(events);
   const pendingDesktopInputs = desktopPendingAsyncInputIds(desktopInputState);
-  const pendingInput = (message) => !message.inputRequest || (!userInputSubmissions.has(JSON.stringify([codexPaths().home, id, String(message.requestId)]))
+  const pendingInput = (message) => !message.inputRequest
+    || (message.source === "app-server" && message.inputRequest.mode === "blocking")
+    || (!userInputSubmissions.has(JSON.stringify([codexPaths().home, id, String(message.requestId), message.turnId || ""]))
     && !userInputSubmissions.has(JSON.stringify([codexPaths().home, id, interactionDedupeKey(message)]))
     && !userInputResolved(message.inputRequest, message.requestId, events, desktopInputState));
   const ipcInteractions = [...(codexIpcClient?.getRecentInteractionMessages(id) || []), ...localInteractions].filter(pendingInput);
@@ -3193,17 +3210,31 @@ async function getMessages(id, { limit = DEFAULT_MESSAGE_LIMIT, before = null } 
     const stat = await rolloutHistoryStat(rolloutPath);
     const parsed = await parseRolloutTail(rolloutPath, stat, limit, Date.now(), before);
     // Historical approvals are not actionable; only the current poll supplies them.
-    const messages = parsed.messages.filter((message) => message.role !== "interaction");
+    const visible = messageCache.get(rolloutPath)?.result;
+    const known = new Set(visible?.historyFileId === stat.historyFileId
+      ? visible.messages.filter((m) => m.sourceOffset < Number(before) && m.pairedOffset >= Number(before)).map((m) => m.sourceOffset) : []);
+    const messages = parsed.messages.filter((message) => message.role !== "interaction" && !known.has(message.sourceOffset));
     return { thread, ...parsed, ...limitMessagesForClient(messages, {}, limit, parsed.historyStart) };
   }
   const parsed = await parseRollout(rolloutPath, { limit, preferTail: true });
-  if (!liveMessages.length) {
-    const limited = limitMessagesForClient(parsed.messages.filter(pendingInput), parsed.status, limit, parsed.historyStart);
-    const status = { ...parsed.status, interactionRequired: limited.messages.some((message) => message.requiresDesktopAction) };
-    return { thread, ...parsed, ...limited, status };
+  const owner = appServerClients.get(id)?.active.has(id);
+  let shared = null;
+  if (!owner && !thread.isSubagent && (parsed.status.thinking || parsed.status.staleTurnId) && ALLOW_WRITE) {
+    const { home, version } = await refreshCodexHomeContext({ source: "shared-requests" });
+    try {
+      shared = await pendingSharedRequests(home, id, parsed.status.turnId || parsed.status.staleTurnId, () => assertSendHome(home, version));
+    } catch {
+      // A lost subscription must not prevent the user from reading history.
+    }
+    for (const request of shared || []) {
+      const message = messageFromInteractionEvent(request.timestamp, { ...request, requestId: request.id },
+        { source: "app-server", lineNumber: 1300000 + liveMessages.length });
+      if (message) liveMessages.push(message);
+    }
   }
   const status = {
     ...parsed.status,
+    ...(shared?.length && parsed.status.staleTurnId ? { thinking: true, turnId: parsed.status.staleTurnId, staleTurn: false } : {}),
     interactionRequired: parsed.status?.interactionRequired || ipcInteractions.some((message) => message.requiresDesktopAction)
   };
   // IPC history is actionable only when the latest rollout also identifies the
@@ -3213,7 +3244,18 @@ async function getMessages(id, { limit = DEFAULT_MESSAGE_LIMIT, before = null } 
     || (message.inputRequest.mode === "async" ? pendingRolloutInputs.has(message.inputRequest.sourceId)
       : !parsed.status.turnId || !message.turnId || message.turnId === parsed.status.turnId)).map((message) => message.inputRequest?.mode === "async"
         ? { ...message, inputReplyMode: pendingRolloutInputs.get(message.inputRequest.sourceId).inputReplyMode } : message);
-  const messages = dedupeInteractionMessages([...parsed.messages, ...currentLiveMessages].filter(pendingInput)).sort(messageSortCompare);
+  // A tool invocation in the rollout alone is not a live approval. An
+  // authoritative App Server snapshot also retires resolved interactions.
+  const native = owner || shared !== null;
+  const history = parsed.messages.flatMap((message) => {
+    if (!message.approvalKind && message.inputRequest?.mode !== "blocking") return [message];
+    if (native) return [];
+    if (currentLiveMessages.some((live) => interactionDedupeKey(live) === interactionDedupeKey(message))) return [];
+    return [{ ...message, canApprove: false, canRespond: false, desktopOnly: true }];
+  });
+  const live = currentLiveMessages.filter((message) => !native || message.source !== "desktop-ipc"
+    || (!message.approvalKind && message.inputRequest?.mode !== "blocking"));
+  const messages = dedupeInteractionMessages([...history, ...live].filter(pendingInput)).sort(messageSortCompare);
   status.interactionRequired = messages.some((message) => message.requiresDesktopAction);
   const limited = limitMessagesForClient(messages, status, limit, parsed.historyStart);
   return {
@@ -3364,10 +3406,10 @@ function webpDimensions(bytes) {
 
 let modelCatalogCache = null;
 async function getModels(threadId = "") {
-  const { home } = await refreshCodexHomeContext({ source: "models" });
+  const { home, version } = await refreshCodexHomeContext({ force: true, source: "models" });
   if (!modelCatalogCache || modelCatalogCache.home !== home || Date.now() - modelCatalogCache.at > 60000) {
     const models = await readModelCatalog({ cli: CODEX_CLI, home, cwd: home });
-    if (codexPaths().home !== home) throw Object.assign(new Error("Codex home changed; refresh the model list."), { status: 409 });
+    if ((await refreshCodexHomeContext({ force: true })).version !== version) throw Object.assign(new Error("Codex home changed; refresh the model list."), { status: 409 });
     modelCatalogCache = { home, at: Date.now(), models };
   }
   const models = modelCatalogCache.models;
@@ -3375,11 +3417,14 @@ async function getModels(threadId = "") {
   if (threadId) {
     const thread = await findThread(threadId);
     if (!thread) throw Object.assign(new Error("Thread not found"), { status: 404 });
-    settings = { model: thread.model || null };
-    try {
-      settings = mergeModelSettings(settings, await readRolloutModelSettings(resolveRolloutPath(thread.rolloutPath)));
-    } catch {
-      // Missing or unreadable rollouts do not prevent catalog discovery.
+    settings = mergeModelSettings({}, thread);
+    if (!settings.model || !settings.effort) {
+      try {
+        const fallback = await readRolloutModelSettings(resolveRolloutPath(thread.rolloutPath));
+        settings = mergeModelSettings(fallback, settings);
+      } catch {
+        // Missing or unreadable rollouts do not prevent catalog discovery.
+      }
     }
     try {
       const client = getCodexIpcClient();
@@ -3393,15 +3438,23 @@ async function getModels(threadId = "") {
     } catch {
       // A background conversation may have no Desktop owner; retain known metadata.
     }
+    try {
+      const shared = await readSharedThreadSettings(home, threadId);
+      if (shared) settings = mergeModelSettings(settings, shared);
+    } catch {
+      // The local database remains usable if a shared peer disconnects.
+    }
   }
-  if ((await refreshCodexHomeContext({ source: "models" })).home !== home) {
+  if ((await refreshCodexHomeContext({ force: true, source: "models" })).version !== version) {
     throw Object.assign(new Error("Codex home changed; refresh the model list."), { status: 409 });
   }
   return { models, settings };
 }
 
-async function sendToCodex(text, threadId, images = [], { newThread = false, projectId = "", model, effort, steer = false } = {}) {
-  const { home } = await refreshCodexHomeContext({ source: "send" });
+async function sendToCodex(text, threadId, images = [], { newThread = false, projectId = "", model, effort,
+  steer = false, expectedTurnId, allowQueue = false, answerHome, answerVersion } = {}) {
+  const { home, version } = await refreshCodexHomeContext({ source: "send" });
+  if (answerHome && (answerHome !== home || (answerVersion != null && answerVersion !== version))) throw Object.assign(new Error("Codex home changed. Refresh the conversation."), { status: 409 });
   if (!ALLOW_WRITE) {
     const err = new Error("Read-only mode is enabled. Restart without --readonly to send messages to Codex Desktop.");
     err.status = 403;
@@ -3414,7 +3467,8 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
     err.status = 400;
     throw err;
   }
-  if (trimmed.length > 12000) {
+  // Question answers are validated individually before adding the question text and reply envelope.
+  if (!answerHome && trimmed.length > 12000) {
     const err = new Error("Message is too long");
     err.status = 400;
     throw err;
@@ -3433,8 +3487,8 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
       throw err;
     }
     const project = projectId ? await resolveNewThreadProject(projectId) : null;
-    await assertSendHome(home);
-    const result = await startNewCodexThread(trimmed, project, settings);
+    await assertSendHome(home, version);
+    const result = await startNewCodexThread(trimmed, project, settings, version);
     threadsCache = null;
     return {
       ok: true,
@@ -3461,6 +3515,9 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
     throw err;
   }
 
+  if (targetThread.isSubagent || (targetThread.threadSource && subagentInfo(targetThread).isSubagent)) {
+    throw Object.assign(new Error("Subagent conversations are read-only."), { status: 403 });
+  }
   const key = JSON.stringify([home, targetThreadId]);
   if (threadSendsInFlight.has(key)) {
     throw Object.assign(new Error("A message is already being submitted for this conversation."), { status: 409 });
@@ -3470,13 +3527,14 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
     const input = desktopUserInput(trimmed, normalizedImages);
     const localFirst = appServerClients.has(targetThreadId) || (!steer && await isAppServerThread(targetThread));
     const result = await deliverThreadInput({
-      threadId: targetThreadId, input, settings, steer, localFirst,
-      assertHome: () => assertSendHome(home),
-      startQueuedTurn: (entry) => startSharedQueuedTurn(home, targetThreadId, entry, () => assertSendHome(home)),
+      threadId: targetThreadId, input, settings, steer, expectedTurnId, allowQueue, localFirst,
+      assertHome: () => assertSendHome(home, version),
+      steerShared: () => steerSharedTurn(home, targetThreadId, input, expectedTurnId, () => assertSendHome(home, version)),
+      startQueuedTurn: (entry) => startSharedQueuedTurn(home, targetThreadId, entry, () => assertSendHome(home, version)),
       sendDesktop: async () => {
         const ipc = getCodexIpcClient();
         await ipc.ensureReady();
-        await assertSendHome(home);
+        await assertSendHome(home, version);
         const method = steer ? "thread-follower-steer-turn" : "thread-follower-start-turn";
         if (ipc.protocol.detected && ipc.protocol.versions[method] == null) {
           throw Object.assign(new Error("Desktop does not expose the requested send method."), { desktopIpcUnavailable: true });
@@ -3490,14 +3548,16 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
         await openCodexUrl(`codex://threads/${encodeURIComponent(targetThreadId)}`);
         await getCodexIpcClient().waitForConversationEvent(targetThreadId, { sinceMs: openedAt, timeoutMs: 6000 });
       },
-      openLocal: async (desktopError) => {
+      validateLocal: async (desktopError) => {
         if (!targetThread.rolloutPath && desktopError && isNoOpenOwnerError(desktopError)) {
           throw Object.assign(new Error("Desktop has no open receiver for this conversation."), { status: 409, needsDesktopOwner: true });
         }
         if (!appServerClients.has(targetThreadId)) {
           await checkLocalThreadFallback(targetThread, home, desktopError || Object.assign(new Error("Cannot verify the local conversation."), { status: 409 }));
         }
-        await assertSendHome(home);
+      },
+      openLocal: async () => {
+        await assertSendHome(home, version);
         return getLocalAppServerClient(home, targetThreadId);
       }
     });
@@ -3505,15 +3565,16 @@ async function sendToCodex(text, threadId, images = [], { newThread = false, pro
       images: normalizedImages.map(({ name, mimeType, size }) => ({ name, mimeType, size })),
       sentAt: new Date().toISOString() };
   } catch (error) {
-    if (codexPaths().home === home) recordNotice(targetThreadId, { severity: "error", title: "Send failed", content: error.message, source: "send" });
+    if (!error.canQueue && codexPaths().home === home) recordNotice(targetThreadId, { severity: "error", title: "Send failed", content: error.message, source: "send" });
     throw error;
   } finally {
     threadSendsInFlight.delete(key);
   }
 }
 
-async function assertSendHome(home) {
-  if ((await refreshCodexHomeContext({ source: "send" })).home !== home) {
+async function assertSendHome(home, version) {
+  const current = await refreshCodexHomeContext({ source: "send", force: true });
+  if (current.home !== home || (version != null && version !== current.version)) {
     throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
   }
 }
@@ -3530,10 +3591,6 @@ async function checkLocalThreadFallback(thread, home, desktopError) {
   if (!filePath?.startsWith(path.join(realHome, "sessions") + path.sep)) throw desktopError;
   const metadata = await sessionMetadataReader.read(filePath);
   if (metadata.id !== thread.id || subagentInfo(metadata).isSubagent || subagentInfo(thread).isSubagent) throw desktopError;
-  const filter = await readThreadAccountFilter([thread.id]);
-  if (filter?.mappedThreadIds.has(thread.id) && !filter.allowedThreadIds.has(thread.id)) {
-    throw Object.assign(new Error("This conversation belongs to another Codex account."), { status: 409 });
-  }
 }
 
 function conversationIdFromStartConversation(response) {
@@ -3553,7 +3610,7 @@ async function getLocalAppServerClient(home = codexPaths().home, threadId = "") 
   if (!client || client.closed || client.failure) {
     if (client) await client.close();
     if (codexPaths().home !== home) throw Object.assign(new Error("Codex home changed; refresh before sending."), { status: 409 });
-    client = new AppServerThreadClient({
+    const options = {
       cli: CODEX_CLI, home, cwd: process.cwd(),
       onChange: (id) => {
         if (id && codexPaths().home === home) updateNotifier.mark({ threads: true, threadIds: [id] });
@@ -3561,7 +3618,12 @@ async function getLocalAppServerClient(home = codexPaths().home, threadId = "") 
       onNotice: (id, content) => {
         if (codexPaths().home === home) recordNotice(id, { severity: "error", title: "Codex execution failed", content, source: "app-server" });
       }
-    });
+    };
+    // New conversations start on Desktop's own server when possible, so
+    // Desktop receives thread/started without a synthetic unarchive event.
+    const endpoint = !threadId && await verifiedSharedSocket(home);
+    if (endpoint) client = await AppServerThreadClient.connectShared(endpoint, options);
+    if (!client || client.failure || client.closed) client = new AppServerThreadClient(options);
     if (threadId) {
       appServerClients.set(threadId, client);
       const registered = client;
@@ -3577,7 +3639,7 @@ async function isAppServerThread(thread) {
   return (await sessionMetadataReader.read(filePath)).originator === "codex_lan_companion";
 }
 
-async function startNewCodexThread(text, project = null, settings = {}) {
+async function startNewCodexThread(text, project = null, settings = {}, version) {
   const home = codexPaths().home;
   if (project?.codexHome && project.codexHome !== home) {
     const error = new Error("Codex home changed; refresh the project list before sending.");
@@ -3588,16 +3650,16 @@ async function startNewCodexThread(text, project = null, settings = {}) {
   try {
     await client.ensureReady();
   } catch {
-    return startNewCodexThreadViaAppServer(text, project, home, settings);
+    return startNewCodexThreadViaAppServer(text, project, home, settings, version);
   }
   // Modern Desktop has removed the legacy creation method. Do not wait for
   // request discovery to time out when the installed protocol proves it absent.
   if (client.protocol.detected && client.protocol.versions["thread-follower-start-turn"] !== 1
     && !Object.hasOwn(client.protocol.versions, "start-conversation")) {
-    return startNewCodexThreadViaAppServer(text, project, home, settings);
+    return startNewCodexThreadViaAppServer(text, project, home, settings, version);
   }
   try {
-    await assertSendHome(home);
+    await assertSendHome(home, version);
     const response = await client.startConversation(text, [], project, settings);
     const threadId = conversationIdFromStartConversation(response);
     if (!threadId) throw new Error("Codex Desktop did not confirm the new conversation ID. Check Desktop before sending again.");
@@ -3605,14 +3667,15 @@ async function startNewCodexThread(text, project = null, settings = {}) {
   } catch (error) {
     // A timeout can hide successful creation; never retry that request.
     if (!/^(no-client-found|request-version-mismatch|method-not-found)$/.test(error.message || "")) throw error;
-    return startNewCodexThreadViaAppServer(text, project, home, settings);
+    return startNewCodexThreadViaAppServer(text, project, home, settings, version);
   }
 }
 
-async function startNewCodexThreadViaAppServer(text, project = null, home = codexPaths().home, settings = {}) {
+async function startNewCodexThreadViaAppServer(text, project = null, home = codexPaths().home, settings = {}, version) {
   const startedAt = Date.now();
   const assertHome = async () => {
-    if ((await refreshCodexHomeContext({ source: "new-thread" })).home !== home) {
+    const current = await refreshCodexHomeContext({ source: "new-thread", force: true });
+    if (current.home !== home || (version != null && current.version !== version)) {
       const error = new Error("Codex home changed; refresh before sending. No message was sent.");
       error.status = 409;
       throw error;
@@ -3624,6 +3687,7 @@ async function startNewCodexThreadViaAppServer(text, project = null, home = code
   try {
     await assertHome();
     client = await getLocalAppServerClient(home);
+    await assertHome();
     const created = await client.createThread({
       cwd: project?.rootPaths[0] || process.cwd(),
       workspaceRoots: project?.rootPaths || [process.cwd()],
@@ -3638,17 +3702,19 @@ async function startNewCodexThreadViaAppServer(text, project = null, home = code
       if (firstMessagePersisted) notifyDesktopThreadAvailable(threadId, home);
     });
     appServerThreadIds.add(threadId);
+    threadAccountCache = null;
     threadsCache = null;
     const createdAt = Date.now();
     await assertHome();
     const response = await client.startFirstTurn(threadId, desktopUserInput(text), settings);
     firstMessagePersisted = response.firstMessagePersisted === true;
+    threadAccountCache = null;
     if (firstMessagePersisted) notifyDesktopThreadAvailable(threadId, home);
     logInfo(`[new-thread] app-server create=${createdAt - startedAt}ms submit=${Date.now() - createdAt}ms total=${Date.now() - startedAt}ms previewReady=${firstMessagePersisted}`);
-    return { threadId, turnId: response.turn?.id || null, source: "app-server" };
+    return { threadId, turnId: response.turn?.id || null, source: client.socket ? "app-server-shared" : "app-server" };
   } catch (error) {
     if (client && (error.status !== 504 || !threadId)) await client.close();
-    if (codexPaths().home === home && (threadId || error.threadId)) {
+    if (codexPaths().home === home && (version == null || codexHomeState.version === version) && (threadId || error.threadId)) {
       error.threadId = threadId || error.threadId;
       error.status ||= 503;
       error.message = `The conversation was created, but its first message could not be confirmed. Check its messages before sending again. ${error.message}`;
@@ -3684,45 +3750,80 @@ function isNoOpenOwnerError(error) {
   return message === "no-client-found" || message.includes("thread-role-timeout");
 }
 
-async function interruptCodex(threadId) {
-  if (!ALLOW_WRITE) {
-    const err = new Error("Read-only mode is enabled. Restart without --readonly to control Codex Desktop.");
-    err.status = 403;
-    throw err;
+async function writableThread(threadId) {
+  if (!ALLOW_WRITE) throw Object.assign(new Error("Read-only mode is enabled."), { status: 403 });
+  if (!threadId || typeof threadId !== "string") throw Object.assign(new Error("Select a conversation."), { status: 400 });
+  const { home, version } = await refreshCodexHomeContext({ force: true, source: "control" });
+  const thread = await findThread(threadId);
+  if (!thread) throw Object.assign(new Error("Thread not found"), { status: 404 });
+  if (isArchivedThread(thread) || subagentInfo(thread).isSubagent) {
+    throw Object.assign(new Error("This conversation is read-only."), { status: 403 });
   }
-  const targetThreadId = threadId || (await getThreads())[0]?.id;
-  if (!targetThreadId) {
-    const err = new Error("No target thread selected");
-    err.status = 400;
-    throw err;
-  }
-  if (!(await findThread(targetThreadId))) {
-    const err = new Error("Thread not found");
-    err.status = 404;
-    throw err;
-  }
+  const assertHome = () => assertSendHome(home, version);
+  await assertHome();
+  return { home, thread, assertHome };
+}
 
-  const localClient = appServerClients.get(targetThreadId);
-  if (localClient?.active.has(targetThreadId)) {
-    await localClient.interrupt(targetThreadId);
-    return { ok: true, mode: "app-server", threadId: targetThreadId, interruptedAt: new Date().toISOString() };
+async function compactCodex(threadId) {
+  const { home, thread, assertHome } = await writableThread(threadId);
+  const key = JSON.stringify([home, threadId]);
+  if (threadSendsInFlight.has(key) || appServerClients.get(threadId)?.active.has(threadId)) {
+    throw Object.assign(new Error("Wait for the current turn to finish before compacting."), { status: 409 });
   }
+  threadSendsInFlight.add(key);
+  let client;
   try {
-    await getCodexIpcClient().interruptTurn(targetThreadId);
-  } catch (error) {
-    if (isNoOpenOwnerError(error)) {
-      const err = new Error("Codex Desktop has no open owner for this thread. Open the target conversation in Codex Desktop, then try again.");
-      err.status = 409;
-      throw err;
+    await checkLocalThreadFallback(thread, home, Object.assign(new Error("Cannot verify the local conversation."), { status: 409 }));
+    if (await compactSharedThread(home, threadId, assertHome)) {
+      return { ok: true, threadId, mode: "app-server-shared" };
     }
-    throw error;
+    await assertHome();
+    client = await getLocalAppServerClient(home, threadId);
+    try {
+      await client.resumeThread(threadId);
+    } catch (error) {
+      if (/already has an active writer/i.test(error.message)) {
+        throw Object.assign(new Error("Use /compact in Desktop or start Desktop in shared mode."), { status: 409, desktopOnly: true });
+      }
+      throw error;
+    }
+    await assertHome();
+    await client.compact(threadId);
+    return { ok: true, threadId, mode: "app-server" };
+  } finally {
+    threadSendsInFlight.delete(key);
+    if (client && !client.active.size && !client.pendingThreadPreviews.size) await client.close();
   }
-  return {
-    ok: true,
-    mode: "desktop-ipc",
-    threadId: targetThreadId,
-    interruptedAt: new Date().toISOString()
-  };
+}
+
+async function interruptCodex(threadId, expectedTurnId) {
+  const { home, assertHome } = await writableThread(threadId);
+  const local = appServerClients.get(threadId);
+  let mode;
+  if (local?.active.has(threadId)) {
+    if (expectedTurnId && local.active.get(threadId) !== expectedTurnId) {
+      throw Object.assign(new Error("The active turn changed. Refresh the conversation."), { status: 409 });
+    }
+    await local.interrupt(threadId);
+    mode = "app-server";
+  } else if (await interruptSharedTurn(home, threadId, expectedTurnId, assertHome)) {
+    mode = "app-server-shared";
+  } else {
+    const ipc = getCodexIpcClient();
+    try {
+      await ipc.ensureReady();
+      if (ipc.protocol.detected && ipc.protocol.versions["thread-follower-interrupt-turn"] == null) {
+        throw Object.assign(new Error("Unsupported"), { desktopIpcUnavailable: true });
+      }
+      await assertHome();
+      await ipc.interruptTurn(threadId, expectedTurnId);
+      mode = "desktop-ipc";
+    } catch (error) {
+      if (!isNoOpenOwnerError(error) && !error.desktopIpcUnavailable) throw error;
+      throw Object.assign(new Error("Stop this task in Desktop or start Desktop in shared mode."), { status: 409 });
+    }
+  }
+  return { ok: true, mode, threadId, interruptedAt: new Date().toISOString() };
 }
 
 function normalizeApprovalDecision(value) {
@@ -3730,6 +3831,7 @@ function normalizeApprovalDecision(value) {
   if (["accept", "approve", "yes", "true"].includes(text)) return "accept";
   if (["acceptForSession", "approve-for-session", "always", "session"].includes(text)) return "acceptForSession";
   if (["decline", "deny", "no", "false"].includes(text)) return "decline";
+  if (text === "cancel") return "cancel";
   const err = new Error("Unknown approval decision");
   err.status = 400;
   throw err;
@@ -3867,31 +3969,33 @@ function findLiveApprovalRequest(threadId, fallbackRequestId) {
   return candidates.find((candidate) => fallback && candidate.requestId === fallback) || candidates[0] || null;
 }
 
-async function respondToApproval({ threadId, requestId, decision, approvalKind } = {}) {
-  if (!ALLOW_WRITE) {
-    const err = new Error("Read-only mode is enabled. Restart without --readonly to control Codex Desktop.");
-    err.status = 403;
-    throw err;
-  }
-  const targetThreadId = threadId || (await getThreads())[0]?.id;
-  if (!targetThreadId) {
-    const err = new Error("No target thread selected");
-    err.status = 400;
-    throw err;
-  }
-  if (!(await findThread(targetThreadId))) {
-    const err = new Error("Thread not found");
-    err.status = 404;
-    throw err;
-  }
+async function respondToApproval({ threadId, requestId, turnId, decision, approvalKind } = {}) {
+  const { home, assertHome } = await writableThread(threadId);
+  if (requestId == null || !String(requestId)) throw Object.assign(new Error("Select a pending request."), { status: 400 });
   const normalizedDecision = normalizeApprovalDecision(decision);
-  const localClient = appServerClients.get(targetThreadId);
-  if (localClient?.pendingApprovals(targetThreadId).some((request) => String(request.id) === String(requestId))) {
-    localClient.respondToApproval(targetThreadId, requestId, normalizedDecision);
-    return { ok: true, mode: "app-server", threadId: targetThreadId, requestId,
-      decision: normalizedDecision, approvalKind, decidedAt: new Date().toISOString() };
+  const targetThreadId = threadId;
+  const receipt = (mode) => ({ ok: true, mode, threadId, requestId, decision: normalizedDecision, approvalKind, decidedAt: new Date().toISOString() });
+  const localClient = appServerClients.get(threadId);
+  const local = localClient?.pendingApprovals(threadId).find((request) => String(request.id) === String(requestId));
+  if (local) {
+    if (local.params.turnId && local.params.turnId !== turnId) throw Object.assign(new Error("The approval turn changed."), { status: 409 });
+    await localClient.respondToApproval(threadId, requestId, normalizedDecision);
+    return receipt("app-server");
   }
-  const liveRequest = findLiveApprovalRequest(targetThreadId, requestId);
+  if (String(requestId).startsWith("shared:")) {
+    const method = { command: "item/commandExecution/requestApproval", file: "item/fileChange/requestApproval",
+      permission: "item/permissions/requestApproval" }[approvalKind];
+    if (!method || !turnId) throw Object.assign(new Error("Refresh the pending approval."), { status: 409 });
+    await respondSharedRequest(home, threadId, turnId, requestId, method, (request) => approvalResult(request, normalizedDecision), assertHome);
+    return receipt("app-server-shared");
+  }
+  const liveRequest = findLiveApprovalRequest(threadId, requestId);
+  if (!liveRequest || String(liveRequest.requestId) !== String(requestId)) {
+    throw Object.assign(new Error("Approval is no longer pending. Refresh the conversation."), { status: 409 });
+  }
+  const ipc = getCodexIpcClient();
+  await ipc.ensureReady();
+  await assertHome();
   const decisionCandidates = approvalDecisionCandidatesForRequest(decision, liveRequest);
   const resolvedRequestId = liveRequest?.requestId || String(requestId || "");
   const resolvedKind = liveRequest?.kind || String(approvalKind || "command");
@@ -3914,10 +4018,11 @@ async function respondToApproval({ threadId, requestId, decision, approvalKind }
     for (const { method, mode } of methodCandidates) {
       for (const candidate of decisionCandidates) {
         try {
-          await getCodexIpcClient().request(method, paramsForDecision(candidate, mode));
+          await ipc.request(method, paramsForDecision(candidate, mode));
           lastError = null;
           break;
         } catch (error) {
+          if (!/^(no-client-found|request-version-mismatch|method-not-found|invalid-params)$/.test(error.message)) throw error;
           lastError = error;
         }
       }
@@ -3944,41 +4049,52 @@ async function respondToApproval({ threadId, requestId, decision, approvalKind }
   };
 }
 
-async function respondToUserInput({ threadId, requestId, answers } = {}) {
+async function respondToUserInput({ threadId, requestId, turnId, answers, allowQueue } = {}) {
   if (!ALLOW_WRITE) throw Object.assign(new Error("Read-only mode is enabled."), { status: 403 });
   if (typeof threadId !== "string" || typeof requestId !== "string" || !threadId || !requestId) {
     throw Object.assign(new Error("Select a conversation and a pending input request."), { status: 400 });
   }
-  await refreshCodexHomeContext({ source: "user-input" });
+  const scope = await refreshCodexHomeContext({ source: "user-input", force: true });
   const home = codexPaths().home;
   const key = JSON.stringify([home, threadId, requestId]);
-  if (userInputSubmissions.has(key) || userInputInFlight.has(key)) throw Object.assign(new Error("This answer was already submitted or is being submitted."), { status: 409 });
+  if (userInputInFlight.has(key)) throw Object.assign(new Error("This answer was already submitted or is being submitted."), { status: 409 });
   userInputInFlight.add(key);
   try {
     const data = await getMessages(threadId);
     const message = data.messages.find((message) => String(message.requestId) === requestId && message.inputRequest && message.canRespond && message.requiresDesktopAction);
-    if (!message || codexPaths().home !== home) throw Object.assign(new Error("This input request is no longer pending. Refresh the conversation."), { status: 409 });
+    if (!message || data.thread?.isSubagent || (turnId && message.turnId && turnId !== message.turnId) || codexPaths().home !== home) throw Object.assign(new Error("This input request is no longer pending. Refresh the conversation."), { status: 409 });
+    const submittedKey = JSON.stringify([home, threadId, requestId, message.turnId || ""]);
+    if (userInputSubmissions.has(submittedKey)) throw Object.assign(new Error("This answer was already submitted."), { status: 409 });
     const request = message.inputRequest;
     const validated = validateUserInputAnswers(request, answers);
-    const localClient = appServerClients.get(threadId);
+    let delivery;
     if (request.mode === "blocking") {
       const response = { answers: Object.fromEntries(Object.entries(validated).map(([id, answer]) => [id, { answers: [answer] }])) };
-      if (message.source === "app-server") localClient.respondToUserInput(threadId, requestId, response);
-      else await getCodexIpcClient().request("thread-follower-submit-user-input", {
-        hostId: "local", conversationId: threadId, requestId, response
-      });
+      if (requestId.startsWith("shared:")) {
+        await respondSharedRequest(home, threadId, message.turnId, requestId, "item/tool/requestUserInput", (current) => {
+          validateUserInputAnswers(userInputRequest(current), answers);
+          return response;
+        }, () => assertSendHome(home, scope?.version));
+      } else if (message.source === "app-server") {
+        await assertSendHome(home, scope?.version);
+        const localClient = appServerClients.get(threadId);
+        if (!localClient) throw Object.assign(new Error("Input request is no longer pending."), { status: 409 });
+        await localClient.respondToUserInput(threadId, requestId, response);
+      } else {
+        const ipc = getCodexIpcClient();
+        await ipc.ensureReady();
+        await assertSendHome(home, scope?.version);
+        await ipc.request("thread-follower-submit-user-input", { hostId: "local", conversationId: threadId, requestId, response });
+      }
     } else {
-      const replyText = userInputReplyText(request, validated);
-      const input = desktopUserInput(replyText);
-      if (message.inputReplyMode === "follow-up") await sendToCodex(replyText, threadId);
-      else if (localClient?.active.has(threadId)) await localClient.steerTurn(threadId, input);
-      else await getCodexIpcClient().request("thread-follower-steer-turn", desktopSteerTurnParams(
-        threadId, input, randomUUID(), { text: userInputReplyText(request, validated), cwd: data.thread?.cwd }
-      ));
+      const steer = message.inputReplyMode !== "follow-up";
+      delivery = await sendToCodex(userInputReplyText(request, validated), threadId, [], {
+        answerHome: home, answerVersion: scope?.version, steer, expectedTurnId: steer ? message.turnId || data.status?.turnId : undefined, allowQueue: allowQueue === true
+      });
     }
-    userInputSubmissions.add(key);
-    userInputSubmissions.add(JSON.stringify([home, threadId, interactionDedupeKey(message)]));
-    return { ok: true, threadId, requestId };
+    userInputSubmissions.add(submittedKey);
+    if (request.mode === "async") userInputSubmissions.add(JSON.stringify([home, threadId, interactionDedupeKey(message)]));
+    return { ok: true, threadId, requestId, ...(delivery?.queuedSubmissionId ? { queuedSubmissionId: delivery.queuedSubmissionId } : {}) };
   } finally {
     userInputInFlight.delete(key);
   }
@@ -4126,7 +4242,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/send") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req, MAX_SEND_BODY_BYTES);
-      const result = await sendToCodex(body.message, body.threadId, body.images, { newThread: Boolean(body.newThread), projectId: body.projectId, model: body.model, effort: body.effort, steer: body.steer === true });
+      const result = await sendToCodex(body.message, body.threadId, body.images, {
+        newThread: Boolean(body.newThread), projectId: body.projectId, model: body.model, effort: body.effort,
+        steer: body.steer === true, expectedTurnId: typeof body.expectedTurnId === "string" ? body.expectedTurnId : undefined, allowQueue: body.allowQueue === true
+      });
       updateNotifier.mark({ threads: true, threadIds: [result.threadId] });
       sendJson(res, 200, result);
       return;
@@ -4141,10 +4260,18 @@ const server = http.createServer(async (req, res) => {
       });
       return;
     }
+    if (req.method === "POST" && url.pathname === "/api/compact") {
+      if (!requireAuthorized(req, res, url)) return;
+      const body = await readJsonBody(req);
+      const result = await compactCodex(body.threadId);
+      updateNotifier.mark({ threads: true, threadIds: [result.threadId] });
+      sendJson(res, 200, result);
+      return;
+    }
     if (req.method === "POST" && url.pathname === "/api/interrupt") {
       if (!requireAuthorized(req, res, url)) return;
       const body = await readJsonBody(req);
-      const result = await interruptCodex(body.threadId);
+      const result = await interruptCodex(body.threadId, typeof body.expectedTurnId === "string" ? body.expectedTurnId : undefined);
       updateNotifier.mark({ threads: true, threadIds: [body.threadId || result.threadId] });
       sendJson(res, 200, result);
       return;
@@ -4167,7 +4294,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/api/account") {
       if (!requireAuthorized(req, res, url)) return;
-      const homeState = await refreshCodexHomeContext({ source: "account" });
+      const homeState = await refreshCodexHomeContext({ force: true, source: "account" });
       const account = await getAccountInfo();
       if ((await refreshCodexHomeContext()).version !== homeState.version) throw Object.assign(new Error("Codex home changed; refresh account information."), { status: 409 });
       sendJson(res, 200, { ...account, codexHome: homeState.home, codexHomeVersion: homeState.version });
@@ -4195,8 +4322,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "GET" && url.pathname === "/api/threads") {
       if (!requireAuthorized(req, res, url)) return;
-      const homeState = await refreshCodexHomeContext({ source: "threads" });
-      const rows = await getThreads({ preserveIds: [url.searchParams.get("selectedId")] });
+      const homeState = await refreshCodexHomeContext({ force: true, source: "threads" });
+      const rows = await getThreads();
       const context = await getProjectContext();
       const pageOptions = {
         offset: url.searchParams.get("offset"), limit: url.searchParams.get("limit"),
@@ -4220,7 +4347,7 @@ const server = http.createServer(async (req, res) => {
     const match = url.pathname.match(/^\/api\/threads\/([0-9a-fA-F-]{20,})\/messages$/);
     if (req.method === "GET" && match) {
       if (!requireAuthorized(req, res, url)) return;
-      const homeState = await refreshCodexHomeContext({ source: "messages" });
+      const homeState = await refreshCodexHomeContext({ force: true, source: "messages" });
       const data = await getMessages(match[1], { limit: url.searchParams.get("limit"), before: url.searchParams.get("before") });
       if ((await refreshCodexHomeContext()).version !== homeState.version) {
         const error = new Error("Codex home changed; refresh the conversation.");
@@ -4237,9 +4364,11 @@ const server = http.createServer(async (req, res) => {
     }
     await serveStatic(res, decodeURIComponent(url.pathname));
   } catch (error) {
-    logError(`[http:error] ${requestMethod} ${url.pathname}: ${error?.stack || error?.message || String(error)}`);
+    if (!error.canQueue) logError(`[http:error] ${requestMethod} ${url.pathname}: ${error?.stack || error?.message || String(error)}`);
     if (res.headersSent) { res.destroy(); return; }
-    sendJson(res, error.status || 500, { error: error.message || "Internal server error", ...(error.threadId ? { threadId: error.threadId } : {}) });
+    sendJson(res, error.status || 500, { error: error.message || "Internal server error",
+      ...(error.desktopOnly ? { desktopOnly: true } : {}),
+      ...(error.threadId ? { threadId: error.threadId } : {}), ...(error.canQueue ? { canQueue: true } : {}) });
   }
 });
 

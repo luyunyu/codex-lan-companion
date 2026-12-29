@@ -1,6 +1,4 @@
 import { userInputRequest, answeredUserInputIds, userInputResolved, validateUserInputAnswers, userInputReplyText, userInputAnswered, desktopUserInputState, desktopPendingAsyncInputIds, desktopAsyncInputReplyMode } from "../lib/user-input-requests.js";
-import { desktopUserInput } from "../lib/desktop-user-input.js";
-import { desktopSteerTurnParams } from "../lib/desktop-ipc-protocol.js";
 import assert from "node:assert/strict";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
@@ -8,6 +6,8 @@ import path from "node:path";
 import { test } from "node:test";
 import vm from "node:vm";
 import { readRolloutWindow, readRolloutHistoryWindow, rolloutHistoryFiles } from "../lib/rollout-history.js";
+import { approvalChoices } from "../lib/approval-decisions.js";
+import { applyTurnTiming, mergeRolloutMessages } from "../lib/rollout-messages.js";
 import { stripInjectedUserContext } from "../lib/user-message-content.js";
 import { mergeMessageHistory } from "../public/message-history.js";
 import { ThreadStatusReader } from "../lib/thread-status.js";
@@ -57,9 +57,9 @@ test("filtered-out byte windows still advance their cursors", async (t) => {
 const source = await fs.readFile(new URL("../server.js", import.meta.url), "utf8");
 function serverFixture(file, overrides = {}) {
   const context = {
-    fs, existsSync, readRolloutHistoryWindow, rolloutHistoryFiles, stripInjectedUserContext, userInputRequest, answeredUserInputIds, userInputResolved, userInputAnswered, desktopUserInputState, desktopPendingAsyncInputIds, desktopAsyncInputReplyMode,
+    ALLOW_WRITE: false, refreshCodexHomeContext: async () => ({ home: "/test", version: 1 }), pendingSharedRequests: async () => null, approvalChoices, fs, existsSync, applyTurnTiming, mergeRolloutMessages, readRolloutHistoryWindow, rolloutHistoryFiles, stripInjectedUserContext, userInputRequest, answeredUserInputIds, userInputResolved, userInputAnswered, desktopUserInputState, desktopPendingAsyncInputIds, desktopAsyncInputReplyMode,
     userInputSubmissions: new Set(), userInputInFlight: new Set(),
-    validateUserInputAnswers, userInputReplyText, desktopUserInput, desktopSteerTurnParams,
+    validateUserInputAnswers, userInputReplyText,
     DEFAULT_MESSAGE_LIMIT: 40, MAX_MESSAGE_LIMIT: 1000,
     TAIL_ROLLOUT_MIN_BYTES: 2048, TAIL_ROLLOUT_MAX_BYTES: 8192,
     ACTIVE_STATUS_CACHE_MS: 2000, ACTIVE_TURN_STALE_MS: 600000,
@@ -333,8 +333,7 @@ test("the real pending-message lookup allows the first answer and suppresses sta
   const rows = [{ type: "event_msg", payload: { type: "task_started", turn_id: "turn" } }, { type: "response_item", payload: call }];
   const { file } = await fixture(t, rows.map((row) => JSON.stringify({ ...row, timestamp: now })).join("\n") + "\n");
   const calls = [];
-  const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => {}, randomUUID: () => "client",
-    getCodexIpcClient: () => ({ request: async (...args) => calls.push(args) }) });
+  const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => ({ home: "/test" }), sendToCodex: async (...args) => calls.push(args) });
   const question = userInputRequest(call).questions[0];
   const body = { threadId: "fixture", requestId: call.id, answers: { [question.id]: "Small with details" } };
   assert.equal((await api.getMessages("fixture")).messages.filter((message) => message.inputRequest).length, 1);
@@ -342,7 +341,9 @@ test("the real pending-message lookup allows the first answer and suppresses sta
   assert.equal(calls.length, 0);
   assert.equal((await api.respondToUserInput(body)).ok, true);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], "thread-follower-steer-turn");
+  assert.equal(calls[0][3].steer, true);
+  assert.equal(calls[0][3].expectedTurnId, "turn");
+  assert.deepEqual(answeredUserInputIds(calls[0][0]), [question.id]);
   assert.equal((await api.getMessages("fixture")).messages.filter((message) => message.inputRequest).length, 0);
   await assert.rejects(api.respondToUserInput(body), { status: 409 });
 });
@@ -399,7 +400,7 @@ test("IPC history cannot revive answered questions or questions from previous tu
       + line("event_msg", { type: "task_complete", turn_id: "old" })
       + line("event_msg", { type: "task_started", turn_id: "current" })
       + (currentRunning ? "" : line("event_msg", { type: "task_complete", turn_id: "current" })));
-    const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => {}, codexIpcClient: { events: [], getRecentInteractionMessages: () => [ipcMessage], getRecentNoticeMessages: () => [] } });
+    const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => ({ home: "/test" }), codexIpcClient: { events: [], getRecentInteractionMessages: () => [ipcMessage], getRecentNoticeMessages: () => [] } });
     const page = await api.getMessages("fixture");
     assert.equal(page.messages.some((message) => message.inputRequest), false);
     assert.equal(page.status.interactionRequired, false);
@@ -493,7 +494,7 @@ test("final output and normal completion retain latest questions across fresh lo
   const finished = initial + line("event_msg", { type: "task_complete", turn_id: "latest" });
   await fs.writeFile(file, finished);
   const calls = [];
-  const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => {}, sendToCodex: async (...args) => calls.push(args),
+  const api = serverFixture(file, { ALLOW_WRITE: true, refreshCodexHomeContext: async () => ({ home: "/test" }), sendToCodex: async (...args) => calls.push(args),
     getCodexIpcClient: () => { throw new Error("A completed turn must not be steered"); } });
   page = await api.getMessages("fixture");
   assert.equal(page.status.thinking, false);
@@ -646,4 +647,25 @@ test("cold completed turns recover starts outside the message window and keep se
   assert.equal(result.turns[0].durationMs, 20000);
   assert.equal(result.turns[1].durationMs, 0, "explicit duration takes priority");
   assert.equal(result.turns[0].turnId, "long-child");
+});
+
+test("mixed rollouts retain response-only chat, paired copies, repetitions and exact answer timing", async (t) => {
+  const line = (seconds, type, payload) => JSON.stringify({ timestamp: new Date(1700000000000 + seconds * 1000).toISOString(), type, payload }) + "\n";
+  const answer = { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "answer" }] };
+  const { file } = await fixture(t, line(0, "event_msg", { type: "task_started", turn_id: "one" })
+    + line(1, "event_msg", { type: "user_message", message: "first" })
+    + line(2, "response_item", answer)
+    + line(2, "event_msg", { type: "agent_message", message: "answer" })
+    + line(3, "event_msg", { type: "task_complete", turn_id: "one", duration_ms: 2123 })
+    + line(4, "event_msg", { type: "task_started", turn_id: "two" })
+    + line(5, "response_item", { type: "message", role: "user", content: [{ text: "second" }] })
+    + line(6, "response_item", answer) + line(7, "response_item", answer)
+    + line(8, "event_msg", { type: "task_complete", turn_id: "two", duration_ms: 3890 }));
+  const { messages } = await serverFixture(file).getMessages("fixture");
+  assert.deepEqual(Array.from(messages, (m) => m.content), ["first", "answer", "second", "answer", "answer"]);
+  assert.equal(messages[1].durationMs, 2123);
+  assert.equal(messages[1].phase, "final_answer");
+  assert.equal(messages[3].durationMs, undefined);
+  assert.equal(messages[4].turnId, "two");
+  assert.equal(messages[4].durationMs, 3890);
 });

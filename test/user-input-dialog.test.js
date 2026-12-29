@@ -176,3 +176,17 @@ test("normal output completion keeps an open unanswered dialog and its draft", (
   assert.equal(ui.dialog.renders, renders);
   assert.equal(ui.fields[0].textarea.value, "Still deciding when the final answer arrives");
 });
+
+test("desktop-only prompts do not open and live blocking responses identify their exact turn", async () => {
+  let body;
+  const ui = fixture(async (data) => { body = data; });
+  const blocking = { ...message, turnId: "active", inputRequest: { ...message.inputRequest, mode: "blocking" } };
+  ui.controller.sync("thread", [{ ...blocking, desktopOnly: true }], true);
+  assert.equal(ui.dialog.open, false);
+  ui.controller.sync("thread", [blocking], true);
+  ui.choose(0, "0");
+  ui.type(1, "Additional detail");
+  await ui.listeners.submit(ui.event(null));
+  assert.equal(body.turnId, "active");
+  assert.equal(body.requestId, blocking.requestId);
+});

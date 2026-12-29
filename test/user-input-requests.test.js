@@ -48,28 +48,46 @@ test("async replies use the Desktop envelope and only accepted replies resolve q
 });
 
 const source = await readFile(new URL("../server.js", import.meta.url), "utf8");
-function apiFixture({ allowWrite = true, mode = "async", homeChange = false, reject = false, local = false, replyMode = "steer" } = {}) {
+function apiFixture({ allowWrite = true, mode = "async", homeChange = false, reject = false, local = false, replyMode = "steer", shared = false } = {}) {
   const calls = [];
   let home = "/fixture/home";
   const inputRequest = mode === "async" ? request : userInputRequest({ id: "native", method: "item/tool/requestUserInput", params: { questions: [{ id: "scope", question: "Pick scope" }] } });
-  const submissions = new Set();
+  let ready = false;
   const context = {
     interactionDedupeKey: (message) => JSON.stringify(message.inputRequest),
-    ALLOW_WRITE: allowWrite, codexPaths: () => ({ home }), refreshCodexHomeContext: async () => {},
+    ALLOW_WRITE: allowWrite, codexPaths: () => ({ home }), refreshCodexHomeContext: async () => ({ home }),
+    deliverThreadInput, threadSendsInFlight: new Set(), normalizeSendImages: () => [], recordNotice() {},
+    findThread: async (id) => ({ id, rolloutPath: "fixture" }), checkLocalThreadFallback: async () => {},
+    getLocalAppServerClient: async (_, threadId) => context.appServerClients.get(threadId) || {
+      active: new Map(), close: async () => {},
+      resumeThread: async () => { throw new Error("thread already has an active writer"); },
+      queueTurn: async () => { calls.push(["queue"]); return "entry"; }
+    },
+    steerSharedTurn: async (...args) => { calls.push(["shared", ...args]); return shared === "missing" ? null : "turn"; },
     getMessages: async (threadId) => {
       if (homeChange) home = "/another/home";
-      return { messages: threadId === "thread" && !submissions.has('submitted') ? [{ requestId: "pending", inputRequest, inputReplyMode: replyMode, canRespond: true, requiresDesktopAction: true, source: local ? "app-server" : "desktop-ipc" }] : [] };
+      return { messages: threadId === "thread" ? [{ turnId: "turn", requestId: "pending", inputRequest, inputReplyMode: replyMode, canRespond: true, requiresDesktopAction: true, source: local ? "app-server" : "desktop-ipc" }] : [] };
     },
     validateUserInputAnswers, userInputReplyText, desktopUserInput, desktopSteerTurnParams, randomUUID: () => "client-message",
     appServerClients: new Map(local ? [["thread", {
       active: new Map([["thread", "turn"]]),
+      resumeThread: async () => {},
       steerTurn: async (...args) => calls.push(["steer", ...args]),
       respondToUserInput: (...args) => calls.push(["respond", ...args])
     }]] : []),
     sendToCodex: async (...args) => { calls.push(["send", ...args]); if (reject) throw new Error("send failed"); },
-    getCodexIpcClient: () => ({ request: async (...args) => { calls.push(args); if (reject) throw new Error("unsupported"); } })
+    getCodexIpcClient: () => ({
+      protocol: { detected: false },
+      ensureReady: async () => {
+        if (shared) throw Object.assign(new Error("IPC disconnected"), { desktopIpcUnavailable: true });
+        ready = true;
+      },
+      request: async (...args) => { assert.ok(ready); calls.push(args); if (reject) throw new Error("unsupported"); }
+    })
   };
-  const respond = vm.runInNewContext(`const userInputSubmissions = new Set(); const userInputInFlight = new Set();\n${source.slice(source.indexOf("async function respondToUserInput("), source.indexOf("\nasync function serveStatic("))}\nrespondToUserInput`, context);
+  const sendSource = source.slice(source.indexOf("async function sendToCodex("), source.indexOf("\nasync function checkLocalThreadFallback("));
+  const respond = vm.runInNewContext(`${replyMode === "steer" ? sendSource : ""}
+const userInputSubmissions = new Set(); const userInputInFlight = new Set();\n${source.slice(source.indexOf("async function respondToUserInput("), source.indexOf("\nasync function serveStatic("))}\nrespondToUserInput`, context);
   return { calls, respond, inputRequest };
 }
 
@@ -84,6 +102,22 @@ test("authenticated input handler routes async and blocking answers without star
     if (!local && mode === "async") assert.deepEqual(answeredUserInputIds(calls[0][1].input[0].text), inputRequest.questions.map((question) => question.id));
     await assert.rejects(respond({ threadId: "thread", requestId: "pending", answers: values }), { status: 409 });
   }
+});
+
+test("an IPC outage routes a live question to its original shared turn and never silently queues", async () => {
+  const body = { threadId: "thread", requestId: "pending", answers };
+  const direct = apiFixture({ shared: true });
+  await direct.respond(body);
+  assert.equal(direct.calls.length, 1);
+  const [method, home, thread, input, expected] = direct.calls[0];
+  assert.deepEqual([method, home, thread, expected], ["shared", "/fixture/home", "thread", "turn"]);
+  assert.equal(input[0].text, userInputReplyText(request, answers));
+
+  const offline = apiFixture({ shared: "missing" });
+  await assert.rejects(offline.respond(body), { status: 409, canQueue: true });
+  assert.equal((await offline.respond({ ...body, allowQueue: true })).queuedSubmissionId, "entry");
+  assert.deepEqual(offline.calls.map(([method]) => method), ["shared", "shared", "queue"]);
+  await assert.rejects(offline.respond(body), { status: 409 });
 });
 
 test("readonly, stale ids, another conversation, changed account and malformed answers never write", async () => {

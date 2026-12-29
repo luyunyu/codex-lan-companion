@@ -102,7 +102,17 @@
           <span id="composerPlaceholder" class="composer-placeholder" aria-hidden="true"></span>
           </div>
           <div id="pluginMentionMenu" class="plugin-mention-menu" role="listbox" hidden></div>
-          <div id="skillMentionMenu" class="plugin-mention-menu skill-mention-menu" role="listbox" hidden></div>
+          <div id="skillMentionMenu" class="plugin-mention-menu skill-mention-menu" hidden>
+            <input id="skillFilter" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" aria-controls="skillOptions" />
+            <div id="skillOptions" role="listbox"></div>
+          </div>
+          <div id="commandMenu" class="plugin-mention-menu" hidden>
+            <button id="compactCommand" type="button" class="plugin-mention-item active">
+              <span class="plugin-mention-icon fallback" aria-hidden="true">/</span>
+              <strong>/compact</strong>
+              <span id="compactHint"></span>
+            </button>
+          </div>
           <input
             id="imageInput"
             type="file"
@@ -148,7 +158,7 @@
                   aria-label="引用技能"
                   aria-expanded="false"
                 >
-                  <span class="skill-picker-icon" aria-hidden="true">/</span>
+                  <span class="skill-picker-icon" aria-hidden="true">$</span>
                   <span class="plugin-picker-label">技能</span>
                 </button>
                 <button id="refreshButton" class="icon-button refresh-button" type="button" title="刷新" aria-label="刷新">

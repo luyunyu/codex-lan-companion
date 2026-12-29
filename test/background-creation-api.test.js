@@ -32,12 +32,33 @@ test("real CLI creates, resumes and delivers queued replies to both Desktop- and
   let releaseActiveTurn;
   const activeTurnGate = new Promise((resolve) => { releaseActiveTurn = resolve; });
   t.after(releaseActiveTurn);
+  let releaseSharedTurn;
+  const sharedTurnGate = new Promise((resolve) => { releaseSharedTurn = resolve; });
+  t.after(releaseSharedTurn);
+  let askedSharedQuestion = false;
   const modelInputs = [];
   const model = http.createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
     modelInputs.push(JSON.parse(body));
     if (body.includes("Hold the fixture turn")) await activeTurnGate;
+    if (body.includes("Hold shared turn")) {
+      if (!askedSharedQuestion) {
+        askedSharedQuestion = true;
+        const item = { type: "function_call", id: "fc_question", call_id: "call_question", name: "request_user_input_async",
+          arguments: JSON.stringify({ questions: [{ title: "Which fixture?" }] }) };
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        for (const event of [
+          { type: "response.created", response: { id: "question", status: "in_progress", output: [] } },
+          { type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } },
+          { type: "response.output_item.done", output_index: 0, item },
+          { type: "response.completed", response: { id: "question", status: "completed", output: [item] } }
+        ]) res.write(`data: ${JSON.stringify(event)}\n\n`);
+        res.end();
+        return;
+      }
+      await sharedTurnGate;
+    }
     const item = { id: "fixture-message", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "Fixture reply" }] };
     const response = { id: "fixture-response", object: "response", status: "completed", output: [item], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } };
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -129,10 +150,10 @@ test("real CLI creates, resumes and delivers queued replies to both Desktop- and
     }
     assert.fail(`Fixture service did not start: ${output}`);
   }
-  async function post(body, authorized = true) {
+  async function post(body, authorized = true, endpoint = "/api/send") {
     let response;
     try {
-      response = await fetch(`${base}/api/send`, { method: "POST", signal: AbortSignal.timeout(6000),
+      response = await fetch(`${base}${endpoint}`, { method: "POST", signal: AbortSignal.timeout(6000),
         headers: { "content-type": "application/json", ...(authorized ? { Authorization: "Bearer fixture-code" } : {}) }, body: JSON.stringify(body) });
     } catch (error) { assert.fail(`${error.message}; IPC methods: ${methods.join(",")}; ${output.slice(-1800)}`); }
     return { status: response.status, data: await response.json() };
@@ -194,6 +215,8 @@ test("real CLI creates, resumes and delivers queued replies to both Desktop- and
   assert.equal(await fs.stat(openMarker).catch(() => null), null);
   await stop();
   await start(true);
+  assert.equal((await post({ threadId: first.data.threadId }, true, "/api/compact")).status, 403);
+  assert.equal((await post({ threadId: first.data.threadId }, false, "/api/compact")).status, 401);
   assert.equal((await post({ newThread: true, message: "Read-only fixture", projectId: project.project.id })).status, 403);
   assert.equal((await post({ threadId: first.data.threadId, message: "Read-only reply" })).status, 403);
   assert.equal(modelInputs.length, 2);
@@ -233,8 +256,15 @@ test("real CLI creates, resumes and delivers queued replies to both Desktop- and
   await otherWriter.startTurn(first.data.threadId, [{ type: "text", text: "Hold the fixture turn" }]);
   const cases = [
     { threadId: desktopThread.threadId, message: "Reply to the Desktop writer" },
-    { threadId: first.data.threadId, message: "Reply after ownership moved", steer: true }
+    { threadId: first.data.threadId, message: "Reply after ownership moved", steer: true, allowQueue: true }
   ];
+  const compact = await post({ threadId: desktopThread.threadId }, true, "/api/compact");
+  assert.equal(compact.status, 409);
+  assert.equal(compact.data.desktopOnly, true);
+  const unavailable = await post({ ...cases[1], allowQueue: false });
+  assert.equal(unavailable.status, 409);
+  assert.equal(unavailable.data.canQueue, true);
+  assert.deepEqual((await otherWriter.request("thread/queue/list", { threadId: first.data.threadId })).data, []);
   const receipts = await Promise.all(cases.map((body) => post(body)));
   for (const [index, receipt] of receipts.entries()) {
     assert.equal(receipt.status, 200, JSON.stringify(receipt.data));
@@ -327,4 +357,50 @@ test("real CLI creates, resumes and delivers queued replies to both Desktop- and
   await waitForReply(first.data.threadId, sharedPrompt);
   assert.deepEqual(ownerTurns, [reply.data.turnId]);
   assert.equal(modelInputs.length, 9);
+
+  const threadId = first.data.threadId;
+  const { turn } = await ownerRequest("turn/start", { threadId, input: [{ type: "text", text: "Hold shared turn" }] });
+  try {
+    let question;
+    for (let i = 0; i < 100 && !question; i++) {
+      const response = await fetch(`${base}/api/threads/${threadId}/messages`, { headers: { Authorization: "Bearer fixture-code" } });
+      question = (await response.json()).messages.find((message) => message.inputRequest);
+      if (!question) await pause(40);
+    }
+    assert.equal(question?.inputReplyMode, "steer");
+    const stale = await post({ threadId, message: "Stale supplement", steer: true, expectedTurnId: reply.data.turnId, allowQueue: true });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.data.canQueue, undefined);
+    const answer = await post({ threadId, requestId: question.requestId,
+      answers: { [question.inputRequest.questions[0].id]: "Shared answer" } }, true, "/api/user-input");
+    assert.equal(answer.status, 200, JSON.stringify(answer.data));
+    assert.equal(answer.data.queuedSubmissionId, undefined);
+    const image = await fs.readFile(new URL("../docs/assets/phone-thread-list.png", import.meta.url));
+    const supplement = await post({ threadId, message: "Shared supplement", steer: true,
+      images: [{ name: "fixture.png", mimeType: "image/png", data: image.toString("base64") }] });
+    assert.equal(supplement.status, 200, JSON.stringify(supplement.data));
+    assert.equal(supplement.data.mode, "app-server-shared");
+    assert.equal(supplement.data.turnId, turn.id);
+    assert.deepEqual((await ownerRequest("thread/queue/list", { threadId })).data, []);
+  } finally {
+    releaseSharedTurn();
+  }
+  await waitForReply(threadId, "Shared supplement");
+  assert.deepEqual(ownerTurns, [reply.data.turnId, turn.id]);
+  assert.ok(!JSON.stringify(modelInputs.at(-1)).includes("Stale supplement"));
+  assert.ok(JSON.stringify(modelInputs.at(-1)).includes("Shared answer"));
+  assert.ok(JSON.stringify(modelInputs.at(-1)).includes("Shared supplement"));
+  assert.ok(modelInputs.at(-1).input.some((item) => Array.isArray(item.content)
+    && item.content.some((part) => part.type === "input_image")));
+
+  const announced = new Set();
+  owner.on("message", (frame) => {
+    const message = JSON.parse(frame);
+    if (message.method === "thread/started") announced.add(message.params.thread.id);
+  });
+  const created = await post({ newThread: true, message: "Shared creation fixture", projectId: project.project.id });
+  assert.equal(created.status, 200, JSON.stringify(created.data));
+  assert.equal(created.data.mode, "app-server-shared");
+  await waitForReply(created.data.threadId, "Shared creation fixture");
+  assert.ok(announced.has(created.data.threadId), "Desktop receives the shared thread announcement");
 });
